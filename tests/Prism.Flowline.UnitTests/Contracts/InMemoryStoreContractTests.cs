@@ -55,6 +55,18 @@ public class InMemoryApprovalStoreContractTests
     public Task Keeps_the_contract(ContractCaseName @case) => Contract.Cases.Named(@case.Value).Run();
 }
 
+public class InMemoryExternalRequestStoreContractTests
+{
+    private static readonly ExternalRequestStoreContract Contract = new(_ =>
+        ValueTask.FromResult<IExternalRequestStore>(new InMemoryExternalRequestStore()));
+
+    public static TheoryData<ContractCaseName> Cases => ContractCaseName.Of<ExternalRequestStoreContract>();
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public Task Keeps_the_contract(ContractCaseName @case) => Contract.Cases.Named(@case.Value).Run();
+}
+
 public class InMemoryGatePolicyStoreContractTests
 {
     private static readonly GatePolicyStoreContract Contract = new(_ =>

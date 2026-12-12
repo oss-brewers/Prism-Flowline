@@ -136,6 +136,49 @@ public class FrameworkExecutorEventTests
     }
 
     [Fact]
+    public async Task Agent_updates_are_stored_with_gap_free_sequences_when_the_workflow_logs_them()
+    {
+        await RunAsync(new AgentWorkflow(new ScriptedChatClient(), notifications: new NotificationPolicy { LogAgentUpdates = true }));
+
+        IReadOnlyList<EventEnvelope> stored = await StoredAsync();
+        EventEnvelope[] updates = [.. stored.Where(e => e.EventType == WorkflowEventTypes.AgentUpdate)];
+
+        updates.Should().NotBeEmpty();
+        updates.Should().OnlyContain(e => e.Delivery == EventDeliveryMode.StreamAndLog && e.Sequence > 0);
+        string.Concat(updates.Select(e => JsonDocument.Parse(e.PayloadJson).RootElement.GetProperty("text").GetString()))
+            .Should().Be("The invoice is valid", "a late or reconnecting reader replays every fragment, in order");
+        stored.Select(e => e.Sequence).Should().Equal(Enumerable.Range(1, stored.Count).Select(i => (long)i),
+            "stored updates take their place in the gap-free sequence");
+        Published(WorkflowEventTypes.AgentUpdate).Should().HaveCount(updates.Length, "a stored update is also streamed");
+    }
+
+    [Fact]
+    public async Task An_agent_update_carries_its_contents_with_their_types()
+    {
+        await RunAsync(new AgentWorkflow(new ScriptedChatClient(), notifications: new NotificationPolicy { LogAgentUpdates = true }));
+
+        EventEnvelope first = (await StoredAsync()).First(e => e.EventType == WorkflowEventTypes.AgentUpdate);
+        using JsonDocument payload = JsonDocument.Parse(first.PayloadJson);
+        JsonElement content = payload.RootElement.GetProperty("contents").EnumerateArray().Single();
+
+        content.GetProperty("$type").GetString().Should().Be("text", "a reader can tell text from reasoning, tool calls and results");
+        content.GetProperty("text").GetString().Should().Be("The ");
+    }
+
+    [Fact]
+    public async Task A_custom_event_carries_the_event_s_own_properties()
+    {
+        await RunAsync(new RawEventWorkflow());
+
+        EventEnvelope booked = (await StoredAsync()).Single(e => e.EventType == "custom.shipment-booked");
+        using JsonDocument payload = JsonDocument.Parse(booked.PayloadJson);
+        JsonElement properties = payload.RootElement.GetProperty("properties");
+
+        properties.GetProperty("ExecutorId").GetString().Should().Be("ship", "properties are named as the event's type names them");
+        properties.GetProperty("Data").GetProperty("carrier").GetString().Should().Be("acme");
+    }
+
+    [Fact]
     public async Task A_log_only_workflow_receives_no_agent_updates()
     {
         await RunAsync(new AgentWorkflow(new ScriptedChatClient(), notifications: new NotificationPolicy { StreamEvents = false }));

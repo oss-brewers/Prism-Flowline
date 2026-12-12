@@ -172,6 +172,20 @@ public sealed record NotificationPolicy
     /// </remarks>
     public bool StreamEvents { get; init; } = true;
 
+    /// <summary>
+    /// Whether <c>agent.update</c> events are stored, with sequence numbers, rather than streamed
+    /// only. Defaults to false.
+    /// </summary>
+    /// <remarks>
+    /// An agent's streamed update is transient by default: it reaches live subscribers and leaves no
+    /// record, because the complete answer is stored once as <c>agent.response</c>. Turn this on when
+    /// the fragments themselves must be replayable — a client that reconnects in the middle of an
+    /// answer and must not lose the tokens before it, or a host that replays a run's history. Each
+    /// update then costs one durable event. It follows <see cref="StreamEvents"/> like any stored
+    /// event: logged always, streamed unless the workflow turned streaming off.
+    /// </remarks>
+    public bool LogAgentUpdates { get; init; }
+
     /// <summary>True when this workflow has opted out of live streaming. The log is unaffected.</summary>
     public bool IsLogOnly => !StreamEvents;
 
@@ -223,6 +237,8 @@ public sealed record NotificationPolicy
                      or WorkflowEventTypes.WorkflowWarning
                      or WorkflowEventTypes.WorkflowTerminated
                      or WorkflowEventTypes.RequestPending
+                     or WorkflowEventTypes.RequestAnswered
+                     or WorkflowEventTypes.WorkflowWaiting
         || eventType.StartsWith("approval.", StringComparison.Ordinal)
         || eventType.StartsWith("instance.", StringComparison.Ordinal)
         || eventType.StartsWith("event.", StringComparison.Ordinal);

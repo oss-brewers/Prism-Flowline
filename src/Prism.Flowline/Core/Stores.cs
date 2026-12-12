@@ -113,6 +113,42 @@ public interface IApprovalStore
 }
 
 /// <summary>
+/// The questions runs asked through Agent Framework request ports, and their answers. Shared by every
+/// replica, as the instance store is: an answer accepted on one replica is delivered by another.
+/// </summary>
+/// <remarks>
+/// Keyed by instance and request id, which the engine assigns and keeps across checkpoints. Two rules
+/// matter. Recording a request is idempotent: the engine raises a request again on every resume from a
+/// checkpoint that still holds it, and the record of the first raise, answered or not, is kept. And
+/// answering is single-winner: of two answers to one request, exactly one is accepted, and nothing
+/// answers a request that is no longer pending.
+/// </remarks>
+public interface IExternalRequestStore
+{
+    /// <summary>
+    /// Records a request the first time it is raised and returns the record now stored: the one given,
+    /// or the one already there for the same instance and request id, which is left unchanged.
+    /// </summary>
+    ValueTask<ExternalRequestRecord> AddAsync(ExternalRequestRecord request, CancellationToken cancellationToken);
+
+    ValueTask<ExternalRequestRecord?> GetAsync(string instanceId, string requestId, CancellationToken cancellationToken);
+
+    /// <summary>An instance's requests, oldest first, in every state.</summary>
+    ValueTask<IReadOnlyList<ExternalRequestRecord>> ListForInstanceAsync(string instanceId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Records the answer and moves the request to <see cref="ExternalRequestState.Answered"/>. Returns
+    /// false, changing nothing, when the request is unknown or no longer pending.
+    /// </summary>
+    ValueTask<bool> TryAnswerAsync(
+        string instanceId, string requestId, string responseJson, string answeredBy, DateTimeOffset answeredAt,
+        CancellationToken cancellationToken);
+
+    /// <summary>Moves every pending request of the instance to <see cref="ExternalRequestState.Cancelled"/>.</summary>
+    ValueTask CancelForInstanceAsync(string instanceId, CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// Runtime-editable gate policy (PRD FR-9.2), keyed by tenant/workflow/version/executor.
 /// </summary>
 /// <remarks>

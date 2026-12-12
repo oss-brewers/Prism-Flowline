@@ -31,6 +31,7 @@ public sealed class ApprovalCoordinator : IApprovalService
     private readonly INotificationSink _events;
     private readonly NotificationSequencer _sequencer;
     private readonly IAuditStore? _audit;
+    private readonly IEventStore? _eventStore;
     private readonly TimeProvider _clock;
 
     public ApprovalCoordinator(
@@ -39,23 +40,30 @@ public sealed class ApprovalCoordinator : IApprovalService
         INotificationSink events,
         NotificationSequencer sequencer,
         IAuditStore? audit = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        IEventStore? eventStore = null)
     {
         _approvals = approvals;
         _instances = instances;
         _events = events;
         _sequencer = sequencer ?? throw new ArgumentNullException(nameof(sequencer));
         _audit = audit;
+        _eventStore = eventStore;
         _clock = clock ?? TimeProvider.System;
     }
 
     /// <summary>
     /// Approval events must share the instance's sequence space with progress events — that is what
-    /// puts them on the same SSE stream and inside the same Last-Event-ID replay guarantee.
+    /// puts them on the same SSE stream and inside the same Last-Event-ID replay guarantee. A decision
+    /// may be taken on a replica that never ran the instance, so the sequence follows the stored ones.
     /// </summary>
-    private ValueTask PublishAsync(EventEnvelope envelope, CancellationToken cancellationToken)
-        => _events.PublishAsync(
-            envelope with { Sequence = _sequencer.Next(envelope.InstanceId) }, cancellationToken);
+    private async ValueTask PublishAsync(EventEnvelope envelope, CancellationToken cancellationToken)
+        => await _events.PublishAsync(
+            envelope with
+            {
+                Sequence = await _sequencer.NextAfterStoredAsync(envelope.InstanceId, _eventStore, cancellationToken).ConfigureAwait(false)
+            },
+            cancellationToken).ConfigureAwait(false);
 
     public async ValueTask<ApprovalRequest> RaiseAsync(
         string instanceId, string executorId, ApprovalGate gate, object? input, int superstep, CancellationToken cancellationToken)

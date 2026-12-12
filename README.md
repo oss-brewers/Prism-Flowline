@@ -143,7 +143,7 @@ app.MapWorkflowApi();
 app.Run();
 ```
 
-`AddWorkflowHost` registers every store behind `TryAdd`, so anything you register first wins. `AddBackgroundServices` is what actually executes instances — without it, instances are created and stay `Pending`.
+`AddWorkflowHost` registers every store behind `TryAdd`, so anything you register first wins. `AddBackgroundServices` is what actually executes instances — without it, instances are created and stay `Pending`, unless a start sets `ClaimImmediately`. `AddBackgroundServices(s => s.Retention = false)` and the like switch single services off, for processes with roles.
 
 ### Embedding it beneath your own platform
 
@@ -169,8 +169,16 @@ ExecutorBinding agent   = context.RawNode(myAgent.BindAsExecutor());
 - **Framework executors.** `Node(Executor)` gives any Agent Framework executor a gate, executor
   middleware and an unchanged event stream. `Gate<T>` gates what cannot be wrapped (agents, ports,
   sub-workflows) from in front.
-- **Engine events.** Every engine event is recorded: agent output streams as `agent.update`, and
-  responses are stored as `agent.response`.
+- **Engine events.** Every engine event is recorded: agent output streams as `agent.update` (stored
+  too, with sequences, when a workflow sets `NotificationPolicy.LogAgentUpdates`), and responses are
+  stored as `agent.response`. An executor's own event keeps its public properties.
+- **Request ports.** A request parks the instance with no process holding it. `IInstanceControl.RespondAsync`
+  answers it on any replica, and the run resumes from the checkpoint that holds the request.
+- **Resumption.** Every continuation — an approval, an answer, a retry, a lost lease — resumes from
+  the last checkpoint the run recorded, not from its input.
+- **Interactive starts and roles.** `StartInstanceRequest.ClaimImmediately` claims a new instance on
+  the replica that accepted it; `AddBackgroundServices(select)` runs only the background services a
+  process's role needs.
 - **Your own stores.** `OssBrewers.Prism.Flowline.Testing` proves them against the same contracts the
   in-memory and SQL Server stores pass.
 
@@ -365,8 +373,11 @@ Policies are keyed by workflow **version**, since executor ids and gates change 
 - `POST /instances/{id}/rerun`
 - `POST /instances/{id}/suspend`
 - `POST /instances/{id}/resume`
+- `GET /instances/{id}/requests`
+- `POST /instances/{id}/requests/{requestId}/response`
 
-`GET /instances/{id}/events` is an SSE stream. Instance queries support status, workflow, correlation ID, limit, and offset filters.
+`GET /instances/{id}/events` is an SSE stream. The last two list and answer the requests a run raised
+through Agent Framework request ports; a second answer to one request is refused with `409`. Instance queries support status, workflow, correlation ID, limit, and offset filters.
 
 ### Instance state and audit records
 

@@ -40,6 +40,14 @@ public sealed record DecisionRequestDto(string Decision, string? Comment, JsonEl
 
 public sealed record CancelRequestDto(string? Reason);
 
+/// <summary>The answer to a request a run raised through a request port, as the port expects it.</summary>
+public sealed record RespondRequestDto(JsonElement Response);
+
+/// <summary>A request a run raised through a request port, and its answer once it has one.</summary>
+public sealed record ExternalRequestDto(
+    string RequestId, string PortId, string State, JsonElement? Request, JsonElement? Response,
+    string? AnsweredBy, DateTimeOffset CreatedAt, DateTimeOffset? AnsweredAt, string RespondUrl);
+
 public sealed record RerunRequestDto(string? Mode, JsonElement? Context, string? FromCheckpointId, string? Reason);
 
 /// <summary>
@@ -534,6 +542,19 @@ public static class Endpoints
         app.MapPost("/instances/{id}/resume", async (
             string id, CancelRequestDto? body, HttpContext http, IInstanceControl control, CancellationToken cancellationToken) =>
             (await control.ResumeSuspendedAsync(id, body?.Reason, http.User, cancellationToken).ConfigureAwait(false)).ToHttpResult());
+
+        app.MapGet("/instances/{id}/requests", async (
+            string id, IExternalRequestStore requests, CancellationToken cancellationToken) =>
+            Results.Ok(new
+            {
+                items = (await requests.ListForInstanceAsync(id, cancellationToken).ConfigureAwait(false))
+                    .Select(request => request.ToDto())
+            }));
+
+        app.MapPost("/instances/{id}/requests/{requestId}/response", async (
+            string id, string requestId, RespondRequestDto body, HttpContext http, IInstanceControl control,
+            CancellationToken cancellationToken) =>
+            (await control.RespondAsync(id, requestId, body.Response, http.User, cancellationToken).ConfigureAwait(false)).ToHttpResult());
     }
 
     private static void MapApprovals(IEndpointRouteBuilder app)
@@ -847,6 +868,13 @@ public static class Endpoints
         instance.TenantId, instance.AttemptCount, instance.TerminalReason, instance.CorrelationId,
         instance.RerunOfInstanceId, instance.CreatedAt, instance.CompletedAt);
 
+    public static ExternalRequestDto ToDto(this ExternalRequestRecord request) => new(
+        request.RequestId, request.PortId, request.State.ToString(),
+        request.RequestJson is null ? null : JsonSerializer.Deserialize<JsonElement>(request.RequestJson),
+        request.ResponseJson is null ? null : JsonSerializer.Deserialize<JsonElement>(request.ResponseJson),
+        request.AnsweredBy, request.CreatedAt, request.AnsweredAt,
+        $"/instances/{request.InstanceId}/requests/{request.RequestId}/response");
+
     public static ApprovalDto ToDto(this ApprovalRequest approval) => new(
         approval.ApprovalId, approval.InstanceId, approval.ExecutorId, approval.Reason, approval.State.ToString(),
         approval.Assignees, approval.RequiredApprovers, approval.AllowModification, approval.CreatedAt,
@@ -908,6 +936,8 @@ public static class Endpoints
             title: "Instance is not resumable", detail: result.Detail, statusCode: StatusCodes.Status409Conflict),
         ControlResultKind.UnknownWorkflow => Results.Problem(
             title: "Workflow unavailable", detail: result.Detail, statusCode: StatusCodes.Status409Conflict),
+        ControlResultKind.AlreadyAnswered => Results.Problem(
+            title: "Request already answered", detail: result.Detail, statusCode: StatusCodes.Status409Conflict),
         _ => Results.Problem(
             title: "Invalid state for this action", detail: result.Detail, statusCode: StatusCodes.Status409Conflict)
     };

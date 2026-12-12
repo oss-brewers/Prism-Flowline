@@ -19,6 +19,7 @@ Microsoft.Testing.Platform, NUnit, MSTest, or a console loop.
 | `IInstanceStore` | `InstanceStoreContract` | Build over `context.Clock`. Contention cases for claims, transitions and idempotency keys |
 | `IEventStore` | `EventStoreContract` | Concurrent appends of distinct sequences must all land, in order |
 | `IApprovalStore` | `ApprovalStoreContract` | Concurrent decisions: one closes it; concurrent votes: none is lost |
+| `IExternalRequestStore` | `ExternalRequestStoreContract` | A second raise keeps the first record; concurrent answers: exactly one wins |
 | `IGatePolicyStore` | `GatePolicyStoreContract` | Resolution order instance → tenant → host-wide (`null` tenant) |
 | `ILogStore` | `LogStoreContract` | Entries share sequences; read oldest first |
 | `IAuditStore` | `AuditStoreContract` | Newest first; filter before the limit |

@@ -55,6 +55,19 @@ public class SqlServerApprovalStoreContractTests(SqlServerFixture database)
 }
 
 [Collection(SqlServerCollection.Name)]
+public class SqlServerExternalRequestStoreContractTests(SqlServerFixture database)
+{
+    private readonly ExternalRequestStoreContract _contract = new(_ =>
+        ValueTask.FromResult<IExternalRequestStore>(new SqlServerExternalRequestStore(database.Contexts)));
+
+    public static TheoryData<ContractCaseName> Cases => ContractCaseName.Of<ExternalRequestStoreContract>();
+
+    [RequiresDockerTheory]
+    [MemberData(nameof(Cases))]
+    public Task Keeps_the_contract(ContractCaseName @case) => _contract.Cases.Named(@case.Value).Run();
+}
+
+[Collection(SqlServerCollection.Name)]
 public class SqlServerGatePolicyStoreContractTests(SqlServerFixture database)
 {
     private readonly GatePolicyStoreContract _contract = new(_ =>

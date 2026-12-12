@@ -185,8 +185,11 @@ public static class WorkflowEventTypes
 
     /// <summary>
     /// One streamed update from an Agent Framework agent bound into the graph: executor id, text,
-    /// role and message id. Stream-only, like <see cref="LlmDelta"/>: the complete text arrives in
-    /// <see cref="AgentResponse"/>, and a replayed fragment would mean nothing.
+    /// role, message id, and its contents with their types (text, reasoning, tool calls and results).
+    /// Stream-only by default, like <see cref="LlmDelta"/>: the complete text arrives in
+    /// <see cref="AgentResponse"/>. A workflow that needs them replayable — a client that reconnects
+    /// mid-answer, a host that replays runs — stores them with
+    /// <c>NotificationPolicy.LogAgentUpdates</c>, and they then take sequence numbers.
     /// </summary>
     /// <remarks>
     /// Its own name rather than a reuse of <see cref="LlmDelta"/>, which belongs to Flowline's own
@@ -198,6 +201,20 @@ public static class WorkflowEventTypes
     /// <summary>An agent's complete response: executor id, text, and token usage when reported.</summary>
     public const string AgentResponse = "agent.response";
     public const string RequestPending = "request.pending";
+
+    /// <summary>
+    /// An answer to a pending request was accepted: request id, port id, and who answered. The
+    /// instance is woken and the run takes the answer when it is next claimed, on any replica.
+    /// </summary>
+    public const string RequestAnswered = "request.answered";
+
+    /// <summary>
+    /// The run parked with no process holding it: the status it parked in (<c>AwaitingInput</c> or
+    /// <c>AwaitingApproval</c>), why (<c>request</c>, <c>approval</c> or <c>event</c>), the requests
+    /// it waits for, and the checkpoint it will resume from. Written after the status, so a watcher
+    /// that reads it finds the instance parked.
+    /// </summary>
+    public const string WorkflowWaiting = "workflow.waiting";
     public const string ApprovalRequested = "approval.requested";
     public const string ApprovalDecided = "approval.decided";
     public const string ApprovalExpired = "approval.expired";
@@ -215,7 +232,7 @@ public static class WorkflowEventTypes
     {
         WorkflowStarted, SuperstepStarted, SuperstepCompleted,
         ExecutorInvoked, ExecutorCompleted, ExecutorFailed,
-        LlmDelta, LlmCompleted, AgentUpdate, AgentResponse, RequestPending,
+        LlmDelta, LlmCompleted, AgentUpdate, AgentResponse, RequestPending, RequestAnswered, WorkflowWaiting,
         ApprovalRequested, ApprovalDecided, ApprovalExpired,
         WorkflowWarning, WorkflowOutput, WorkflowTerminated,
         InstanceCancelled, InstanceRerunRequested, InstanceSuspended,

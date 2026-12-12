@@ -23,6 +23,12 @@ public sealed class WorkflowRunnerDependencies
     public required ICheckpointStore<JsonElement> Checkpoints { get; init; }
     public IApprovalStore? Approvals { get; init; }
     public IApprovalService? ApprovalService { get; init; }
+
+    /// <summary>
+    /// Where request-port questions and their answers are kept. Without it a run that asks parks in
+    /// <see cref="InstanceStatus.AwaitingInput"/> and nothing can answer it.
+    /// </summary>
+    public IExternalRequestStore? ExternalRequests { get; init; }
     public IGatePolicyStore? GatePolicies { get; init; }
     public IAuditStore? Audit { get; init; }
 
@@ -49,7 +55,17 @@ public sealed class WorkflowRunner
 {
     private readonly WorkflowRunnerDependencies _deps;
     private int _currentSuperstep;
+
+    /// <summary>
+    /// The last checkpoint the engine committed in this run, or the one it resumed from. Written to
+    /// the instance as each superstep completes, so whichever replica claims the instance next —
+    /// after an approval, an answer, a retry or a lost lease — resumes from here rather than
+    /// starting the graph again from its input.
+    /// </summary>
     private string? _latestCheckpointId;
+
+    /// <summary>Requests the engine raised in this run that have no answer yet.</summary>
+    private readonly HashSet<string> _unanswered = new(StringComparer.Ordinal);
     /// <summary>
     /// Executors attached through <see cref="WorkflowBuildContext.Node(IHostExecutor, Action{ApprovalGateBuilder}?)"/>:
     /// host executors and wrapped framework executors, which may announce a delivery themselves when
@@ -173,6 +189,7 @@ public sealed class WorkflowRunner
         Workflow workflow = await descriptor.Definition.BuildAsync(buildContext, cancellationToken).ConfigureAwait(false);
 
         CheckpointManager checkpointManager = CheckpointManager.CreateJson(_deps.Checkpoints);
+        _latestCheckpointId = instance.LatestCheckpointId;
 
         await PublishAsync(instance, WorkflowEventTypes.WorkflowStarted, new
         {
@@ -203,152 +220,186 @@ public sealed class WorkflowRunner
         CancellationToken cancellationToken)
     {
         object? output = null;
+        bool answered;
 
-        // Every case here is listed in TranslatedEngineEvents, and the order matters: a subclass is
-        // matched before its base, because three framework events are subclasses of others with a
-        // different meaning (agent updates and responses are outputs; sub-workflow errors and
-        // warnings are workflow errors and warnings).
-        await foreach (WorkflowEvent evt in run.WatchStreamAsync(cancellationToken).ConfigureAwait(false))
+        // The stream is watched without blocking on a pending request: it ends when the engine halts
+        // waiting for one, and the instance parks with no process holding it. A request whose answer
+        // is already stored is answered as it is raised; the engine may then have halted before it saw
+        // the answer, so the stream is watched again until a pass answers nothing.
+        do
         {
-            switch (evt)
+            answered = false;
+
+            // Every case here is listed in TranslatedEngineEvents, and the order matters: a subclass is
+            // matched before its base, because three framework events are subclasses of others with a
+            // different meaning (agent updates and responses are outputs; sub-workflow errors and
+            // warnings are workflow errors and warnings).
+            await foreach (WorkflowEvent evt in run.WatchStreamAsync(blockOnPendingRequest: false, cancellationToken).ConfigureAwait(false))
             {
-                case SuperStepStartedEvent started:
-                    // Set on the way in, so the executor events of this superstep carry its number
-                    // rather than the previous one's.
-                    _currentSuperstep = started.StepNumber;
-                    await PublishAsync(instance, WorkflowEventTypes.SuperstepStarted,
-                        new { superstep = started.StepNumber }, null, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                case SuperStepCompletedEvent step:
-                    _currentSuperstep = step.StepNumber;
-                    await PublishAsync(instance, WorkflowEventTypes.SuperstepCompleted,
-                        new { superstep = step.StepNumber }, null, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                case ExecutorInvokedEvent invoked:
-                    await RecordEngineInvocationAsync(instance, invoked.ExecutorId, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                case ExecutorCompletedEvent completed:
-                    await PublishAsync(instance, WorkflowEventTypes.ExecutorCompleted,
-                        new { executorId = completed.ExecutorId, superstep = _currentSuperstep },
-                        completed.ExecutorId, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                case ExecutorFailedEvent failed:
+                switch (evt)
                 {
-                    Exception error = failed.Data ?? new InvalidOperationException("Executor failed without an exception.");
-                    await PublishAsync(instance, WorkflowEventTypes.ExecutorFailed, new
-                    {
-                        executorId = failed.ExecutorId,
-                        superstep = _currentSuperstep,
-                        exceptionType = error.GetType().Name,
-                        message = error.Message
-                    }, failed.ExecutorId, cancellationToken).ConfigureAwait(false);
+                    case SuperStepStartedEvent started:
+                        // Set on the way in, so the executor events of this superstep carry its number
+                        // rather than the previous one's.
+                        _currentSuperstep = started.StepNumber;
+                        await PublishAsync(instance, WorkflowEventTypes.SuperstepStarted,
+                            new { superstep = started.StepNumber }, null, cancellationToken).ConfigureAwait(false);
+                        break;
 
-                    await LogAsync(instance, "Error", failed.ExecutorId, error, cancellationToken).ConfigureAwait(false);
-                    return await ApplyFailureAsync(instance, descriptor, failed.ExecutorId ?? "unknown", error, cancellationToken)
-                        .ConfigureAwait(false);
+                    case SuperStepCompletedEvent step:
+                        _currentSuperstep = step.StepNumber;
+                        if (step.CompletionInfo?.Checkpoint is { } checkpoint)
+                        {
+                            await RecordCheckpointAsync(instance, checkpoint.CheckpointId, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        await PublishAsync(instance, WorkflowEventTypes.SuperstepCompleted,
+                            new { superstep = step.StepNumber }, null, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    case ExecutorInvokedEvent invoked:
+                        await RecordEngineInvocationAsync(instance, invoked.ExecutorId, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    case ExecutorCompletedEvent completed:
+                        await PublishAsync(instance, WorkflowEventTypes.ExecutorCompleted,
+                            new { executorId = completed.ExecutorId, superstep = _currentSuperstep },
+                            completed.ExecutorId, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    case ExecutorFailedEvent failed:
+                    {
+                        Exception error = failed.Data ?? new InvalidOperationException("Executor failed without an exception.");
+                        await PublishAsync(instance, WorkflowEventTypes.ExecutorFailed, new
+                        {
+                            executorId = failed.ExecutorId,
+                            superstep = _currentSuperstep,
+                            exceptionType = error.GetType().Name,
+                            message = error.Message
+                        }, failed.ExecutorId, cancellationToken).ConfigureAwait(false);
+
+                        await LogAsync(instance, "Error", failed.ExecutorId, error, cancellationToken).ConfigureAwait(false);
+                        return await ApplyFailureAsync(instance, descriptor, failed.ExecutorId ?? "unknown", error, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    // Raised when a request port asks, and again whenever the run resumes from a
+                    // checkpoint that still holds the request.
+                    case RequestInfoEvent request:
+                        answered |= await HandleRequestAsync(run, instance, request.Request, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    // Before WorkflowOutputEvent, which it derives from. Matched there, each fragment
+                    // was stored as an output and became the instance's result in turn.
+                    case AgentResponseUpdateEvent update:
+                    {
+                        var payload = new
+                        {
+                            executorId = update.ExecutorId,
+                            text = update.Update.Text,
+                            role = update.Update.Role?.Value,
+                            messageId = update.Update.MessageId,
+                            contents = ContentsOf(update.Update)
+                        };
+
+                        // Stream-only unless the workflow keeps them: a client that reconnects in the
+                        // middle of an answer, or a host that replays runs, needs the fragments stored.
+                        if (_notifications.LogAgentUpdates)
+                        {
+                            await PublishAsync(instance, WorkflowEventTypes.AgentUpdate, payload, update.ExecutorId, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await PublishTransientAsync(instance, WorkflowEventTypes.AgentUpdate, payload, update.ExecutorId, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        break;
+                    }
+
+                    // Also before WorkflowOutputEvent. Still the run's output candidate — the framework
+                    // means it as one, and an agent that ends a graph has nothing else to give — but
+                    // recorded as what it is, with its usage.
+                    case AgentResponseEvent response:
+                        output = response.Response;
+                        await PublishAsync(instance, WorkflowEventTypes.AgentResponse, new
+                        {
+                            executorId = response.ExecutorId,
+                            text = response.Response.Text,
+                            usage = response.Response.Usage is { } usage
+                                ? new { inputTokens = usage.InputTokenCount, outputTokens = usage.OutputTokenCount, totalTokens = usage.TotalTokenCount }
+                                : null
+                        }, response.ExecutorId, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    case WorkflowOutputEvent outputEvent:
+                        output = outputEvent.Data;
+                        await PublishAsync(instance, WorkflowEventTypes.WorkflowOutput,
+                            new { executorId = outputEvent.ExecutorId, result = Describe(outputEvent.Data) },
+                            outputEvent.ExecutorId, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    // Before WorkflowErrorEvent: a failed sub-workflow is a failed node of this graph,
+                    // reported against the node that hosts it rather than against the whole workflow.
+                    case SubworkflowErrorEvent subworkflowError:
+                    {
+                        Exception error = ErrorOf(subworkflowError);
+                        await PublishAsync(instance, WorkflowEventTypes.ExecutorFailed, new
+                        {
+                            executorId = subworkflowError.SubworkflowId,
+                            superstep = _currentSuperstep,
+                            exceptionType = error.GetType().Name,
+                            message = error.Message
+                        }, subworkflowError.SubworkflowId, cancellationToken).ConfigureAwait(false);
+
+                        await LogAsync(instance, "Error", subworkflowError.SubworkflowId, error, cancellationToken).ConfigureAwait(false);
+                        return await ApplyFailureAsync(instance, descriptor, subworkflowError.SubworkflowId ?? "unknown", error, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    case WorkflowErrorEvent errorEvent:
+                        return await ApplyFailureAsync(instance, descriptor, "workflow", ErrorOf(errorEvent), cancellationToken)
+                            .ConfigureAwait(false);
+
+                    case SubworkflowWarningEvent subworkflowWarning:
+                        await PublishAsync(instance, WorkflowEventTypes.WorkflowWarning, new
+                        {
+                            message = subworkflowWarning.Data?.ToString(),
+                            subworkflowId = subworkflowWarning.SubWorkflowId
+                        }, subworkflowWarning.SubWorkflowId, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    case WorkflowWarningEvent warning:
+                        await PublishAsync(instance, WorkflowEventTypes.WorkflowWarning,
+                            new { message = warning.Data?.ToString() }, null, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    case LlmDeltaWorkflowEvent delta:
+                        await PublishTransientAsync(instance, WorkflowEventTypes.LlmDelta,
+                            new { executorId = delta.ExecutorId, delta = delta.Delta },
+                            delta.ExecutorId, cancellationToken).ConfigureAwait(false);
+                        break;
+
+                    // Flowline publishes its own workflow.started, with the attempt and whether it resumed.
+                    case WorkflowStartedEvent:
+                        break;
+
+                    default:
+                        // An event the engine raised is recorded or streamed; none is dropped. This used
+                        // to log at Debug and discard, which is how llm.delta stayed broken while being
+                        // written down in three places, and how a raw executor's own events vanished.
+                        await PublishEngineEventAsync(instance, evt, cancellationToken).ConfigureAwait(false);
+                        break;
                 }
-
-                case RequestInfoEvent request:
-                    await PublishAsync(instance, WorkflowEventTypes.RequestPending, new
-                    {
-                        requestId = request.Request.RequestId,
-                        portId = request.Request.PortInfo.PortId
-                    }, null, cancellationToken).ConfigureAwait(false);
-
-                    await TransitionAsync(instance, InstanceStatus.AwaitingInput, null, cancellationToken).ConfigureAwait(false);
-                    return new RunOutcome(InstanceStatus.AwaitingInput, null, null, null);
-
-                // Before WorkflowOutputEvent, which it derives from. Matched there, each fragment
-                // was stored as an output and became the instance's result in turn.
-                case AgentResponseUpdateEvent update:
-                    await PublishTransientAsync(instance, WorkflowEventTypes.AgentUpdate, new
-                    {
-                        executorId = update.ExecutorId,
-                        text = update.Update.Text,
-                        role = update.Update.Role?.Value,
-                        messageId = update.Update.MessageId
-                    }, update.ExecutorId, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                // Also before WorkflowOutputEvent. Still the run's output candidate — the framework
-                // means it as one, and an agent that ends a graph has nothing else to give — but
-                // recorded as what it is, with its usage.
-                case AgentResponseEvent response:
-                    output = response.Response;
-                    await PublishAsync(instance, WorkflowEventTypes.AgentResponse, new
-                    {
-                        executorId = response.ExecutorId,
-                        text = response.Response.Text,
-                        usage = response.Response.Usage is { } usage
-                            ? new { inputTokens = usage.InputTokenCount, outputTokens = usage.OutputTokenCount, totalTokens = usage.TotalTokenCount }
-                            : null
-                    }, response.ExecutorId, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                case WorkflowOutputEvent outputEvent:
-                    output = outputEvent.Data;
-                    await PublishAsync(instance, WorkflowEventTypes.WorkflowOutput,
-                        new { executorId = outputEvent.ExecutorId, result = Describe(outputEvent.Data) },
-                        outputEvent.ExecutorId, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                // Before WorkflowErrorEvent: a failed sub-workflow is a failed node of this graph,
-                // reported against the node that hosts it rather than against the whole workflow.
-                case SubworkflowErrorEvent subworkflowError:
-                {
-                    Exception error = ErrorOf(subworkflowError);
-                    await PublishAsync(instance, WorkflowEventTypes.ExecutorFailed, new
-                    {
-                        executorId = subworkflowError.SubworkflowId,
-                        superstep = _currentSuperstep,
-                        exceptionType = error.GetType().Name,
-                        message = error.Message
-                    }, subworkflowError.SubworkflowId, cancellationToken).ConfigureAwait(false);
-
-                    await LogAsync(instance, "Error", subworkflowError.SubworkflowId, error, cancellationToken).ConfigureAwait(false);
-                    return await ApplyFailureAsync(instance, descriptor, subworkflowError.SubworkflowId ?? "unknown", error, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-
-                case WorkflowErrorEvent errorEvent:
-                    return await ApplyFailureAsync(instance, descriptor, "workflow", ErrorOf(errorEvent), cancellationToken)
-                        .ConfigureAwait(false);
-
-                case SubworkflowWarningEvent subworkflowWarning:
-                    await PublishAsync(instance, WorkflowEventTypes.WorkflowWarning, new
-                    {
-                        message = subworkflowWarning.Data?.ToString(),
-                        subworkflowId = subworkflowWarning.SubWorkflowId
-                    }, subworkflowWarning.SubWorkflowId, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                case WorkflowWarningEvent warning:
-                    await PublishAsync(instance, WorkflowEventTypes.WorkflowWarning,
-                        new { message = warning.Data?.ToString() }, null, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                case LlmDeltaWorkflowEvent delta:
-                    await PublishTransientAsync(instance, WorkflowEventTypes.LlmDelta,
-                        new { executorId = delta.ExecutorId, delta = delta.Delta },
-                        delta.ExecutorId, cancellationToken).ConfigureAwait(false);
-                    break;
-
-                // Flowline publishes its own workflow.started, with the attempt and whether it resumed.
-                case WorkflowStartedEvent:
-                    break;
-
-                default:
-                    // An event the engine raised is recorded or streamed; none is dropped. This used
-                    // to log at Debug and discard, which is how llm.delta stayed broken while being
-                    // written down in three places, and how a raw executor's own events vanished.
-                    await PublishEngineEventAsync(instance, evt, cancellationToken).ConfigureAwait(false);
-                    break;
             }
+            // The engine ends the stream quietly when this run is told to stop — a lost lease, an
+            // operator's cancel, a replica shutting down. That is not a finished graph: the instance
+            // rests at its last recorded checkpoint for whoever claims it next, and nothing is
+            // written that would read as an outcome.
+            cancellationToken.ThrowIfCancellationRequested();
         }
+        while (answered);
 
         // Stream ended. An approval raised during this run parks the instance rather than completing it.
         if (_deps.Approvals is not null)
@@ -358,9 +409,18 @@ public sealed class WorkflowRunner
 
             if (pending.Any(a => a.State == ApprovalState.Pending))
             {
-                await TransitionAsync(instance, InstanceStatus.AwaitingApproval, null, cancellationToken).ConfigureAwait(false);
+                await ParkAsync(instance, InstanceStatus.AwaitingApproval, "approval", cancellationToken).ConfigureAwait(false);
                 return new RunOutcome(InstanceStatus.AwaitingApproval, null, null, null);
             }
+        }
+
+        // The engine halted on a request nobody has answered yet: park with no process holding the
+        // instance, at the checkpoint that holds the request. An answer wakes it, on any replica.
+        if (_unanswered.Count > 0)
+        {
+            await ParkAsync(instance, InstanceStatus.AwaitingInput, "request", cancellationToken).ConfigureAwait(false);
+            await WakeIfAnsweredMeanwhileAsync(instance, cancellationToken).ConfigureAwait(false);
+            return new RunOutcome(InstanceStatus.AwaitingInput, null, null, null);
         }
 
         // Same reasoning for an event wait: the executor halted and emitted nothing, so the stream
@@ -377,7 +437,7 @@ public sealed class WorkflowRunner
 
             if (waits.Count > 0)
             {
-                await TransitionAsync(instance, InstanceStatus.AwaitingInput, null, cancellationToken).ConfigureAwait(false);
+                await ParkAsync(instance, InstanceStatus.AwaitingInput, "event", cancellationToken).ConfigureAwait(false);
                 return new RunOutcome(InstanceStatus.AwaitingInput, null, null, null);
             }
         }
@@ -670,6 +730,163 @@ public sealed class WorkflowRunner
             m.ClearLease = true;
         }, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>
+    /// Parks the instance and says so on its stream. The status is written first, so a watcher that
+    /// sees <see cref="WorkflowEventTypes.WorkflowWaiting"/> finds the instance already parked.
+    /// </summary>
+    /// <remarks>
+    /// The instance keeps the last checkpoint the engine committed. A gate or a wait halts the engine
+    /// in the middle of a superstep, before that superstep's checkpoint, so the resume runs the parked
+    /// node again with its decision in place, and nothing before it. A request is held by the
+    /// checkpoint of the superstep that raised it, so the resume raises it again and takes its answer.
+    /// </remarks>
+    private async Task ParkAsync(WorkflowInstance instance, InstanceStatus status, string reason, CancellationToken cancellationToken)
+    {
+        await TransitionAsync(instance, status, null, cancellationToken).ConfigureAwait(false);
+        await PublishAsync(instance, WorkflowEventTypes.WorkflowWaiting, new
+        {
+            status = status.ToString(),
+            reason,
+            requests = reason == "request" ? _unanswered.Order(StringComparer.Ordinal).ToArray() : null,
+            checkpointId = _latestCheckpointId
+        }, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Records a committed checkpoint on the instance. Unconditional and cheap — one pointer per
+    /// superstep — because a replica that dies between supersteps leaves only what was written here.
+    /// </summary>
+    private async ValueTask RecordCheckpointAsync(WorkflowInstance instance, string checkpointId, CancellationToken cancellationToken)
+    {
+        _latestCheckpointId = checkpointId;
+        await _deps.Instances.UpdateAsync(instance.InstanceId, m => m.LatestCheckpointId = checkpointId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Records a request the first time the engine raises it, and answers it at once when its answer
+    /// is already stored. Returns true when an answer was sent.
+    /// </summary>
+    private async ValueTask<bool> HandleRequestAsync(
+        StreamingRun run, WorkflowInstance instance, ExternalRequest request, CancellationToken cancellationToken)
+    {
+        if (_deps.ExternalRequests is not { } store)
+        {
+            await PublishRequestPendingAsync(instance, request, cancellationToken).ConfigureAwait(false);
+            _unanswered.Add(request.RequestId);
+            return false;
+        }
+
+        ExternalRequestRecord? record = await store.GetAsync(instance.InstanceId, request.RequestId, cancellationToken).ConfigureAwait(false);
+        if (record is null)
+        {
+            record = await store.AddAsync(new ExternalRequestRecord
+            {
+                InstanceId = instance.InstanceId,
+                RequestId = request.RequestId,
+                TenantId = instance.TenantId,
+                PortId = request.PortInfo.PortId,
+                RequestJson = RequestJson(request),
+                ResponseType = TypeName(request.PortInfo.ResponseType),
+                State = ExternalRequestState.Pending,
+                CreatedAt = _deps.Clock.GetUtcNow()
+            }, cancellationToken).ConfigureAwait(false);
+
+            // Announced once, when first raised. A resume raises it again, and the log already has it.
+            await PublishRequestPendingAsync(instance, request, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (record.State != ExternalRequestState.Answered || record.ResponseJson is null)
+        {
+            _unanswered.Add(request.RequestId);
+            return false;
+        }
+
+        _unanswered.Remove(request.RequestId);
+        await run.SendResponseAsync(ResponseFor(request, record)).ConfigureAwait(false);
+        return true;
+    }
+
+    private ValueTask PublishRequestPendingAsync(WorkflowInstance instance, ExternalRequest request, CancellationToken cancellationToken)
+        => PublishAsync(instance, WorkflowEventTypes.RequestPending, new
+        {
+            requestId = request.RequestId,
+            portId = request.PortInfo.PortId,
+            data = RequestJson(request) is { } json ? JsonSerializer.Deserialize<JsonElement>(json) : (JsonElement?)null
+        }, null, cancellationToken);
+
+    /// <summary>
+    /// Closes the race with an answer accepted while this run still held the instance: the answer
+    /// found it running and could not wake it, and the run parked afterwards. Whichever of the two
+    /// sees the other's write wakes the instance; if both do, the second transition is refused.
+    /// </summary>
+    private async Task WakeIfAnsweredMeanwhileAsync(WorkflowInstance instance, CancellationToken cancellationToken)
+    {
+        if (_deps.ExternalRequests is not { } store)
+        {
+            return;
+        }
+
+        foreach (string requestId in _unanswered)
+        {
+            if (await store.GetAsync(instance.InstanceId, requestId, cancellationToken).ConfigureAwait(false) is
+                { State: ExternalRequestState.Answered })
+            {
+                await _deps.Instances.TryTransitionAsync(
+                    instance.InstanceId, InstanceStatus.AwaitingInput, InstanceStatus.Dispatchable,
+                    m => m.ClearLease = true, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+    }
+
+    /// <summary>The stored answer bound to the type the port expects.</summary>
+    private static ExternalResponse ResponseFor(ExternalRequest request, ExternalRequestRecord record)
+    {
+        string typeName = record.ResponseType ?? TypeName(request.PortInfo.ResponseType);
+        Type responseType = Type.GetType(typeName, throwOnError: false)
+            ?? throw new InvalidOperationException(
+                $"The answer to request '{request.RequestId}' cannot be bound: type '{typeName}' is not loaded.");
+
+        object? value = JsonSerializer.Deserialize(record.ResponseJson!, responseType, JsonOptions.Default);
+        return request.CreateResponse(value!);
+    }
+
+    private static string TypeName(Microsoft.Agents.AI.Workflows.Checkpointing.TypeId type)
+        => $"{type.TypeName}, {type.AssemblyName}";
+
+    /// <summary>The request's data as JSON, or null when it has none.</summary>
+    private static string? RequestJson(ExternalRequest request)
+    {
+        if (request.TryGetDataAs(out JsonElement element))
+        {
+            return element.GetRawText();
+        }
+
+        return request.Data.As<object>() is { } value ? SafeSerialize(value) : null;
+    }
+
+    /// <summary>
+    /// An agent update's contents — text, reasoning, tool calls and their results — with the type of
+    /// each, so a stored update can be read back for what it carried, not only its text.
+    /// </summary>
+    private static JsonElement? ContentsOf(Microsoft.Agents.AI.AgentResponseUpdate update)
+    {
+        if (update.Contents is not { Count: > 0 } contents)
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.SerializeToElement(contents, Microsoft.Extensions.AI.AIJsonUtilities.DefaultOptions);
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     private ValueTask PublishAsync(
         WorkflowInstance instance, string eventType, object payload, string? executorId, CancellationToken cancellationToken)
     {
@@ -760,8 +977,28 @@ public sealed class WorkflowRunner
         {
             executorId,
             eventType = type.FullName,
-            data = ToJsonValue(evt.Data)
+            data = ToJsonValue(evt.Data),
+            properties = PropertiesOf(evt)
         }, executorId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Every public property of an event the run loop has no case for, when the event serialises as
+    /// a whole. An executor's own event often carries what matters in properties of its own rather
+    /// than in <see cref="WorkflowEvent.Data"/>; without them a stored event could not be read back
+    /// for what it said. Named as the event's type names them, so a reader that knows the type can
+    /// bind them back to it.
+    /// </summary>
+    private static JsonElement? PropertiesOf(WorkflowEvent evt)
+    {
+        try
+        {
+            return JsonSerializer.SerializeToElement(evt, evt.GetType());
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     /// <summary><c>MagenticPlanCreatedEvent</c> becomes <c>magentic-plan-created</c>.</summary>

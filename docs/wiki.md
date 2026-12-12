@@ -22,7 +22,7 @@ This page is the repository-level technical wiki. It documents the implementatio
   - [Node kinds](#node-kinds) · [Custom nodes](#custom-nodes--the-extension-seam) · [Validation](#validation)
 - [Workflow audit records](#workflow-audit-records)
 - [Registering workflows and middleware](#registering-workflows-and-middleware)
-- [Embedding Flowline](#embedding-flowline) — [sources](#workflows-the-host-was-not-composed-with) · [framework executors](#framework-executors-as-nodes) · [proving a store](#proving-a-store)
+- [Embedding Flowline](#embedding-flowline) — [sources](#workflows-the-host-was-not-composed-with) · [framework executors](#framework-executors-as-nodes) · [request ports](#answering-request-ports) · [interactive starts and roles](#interactive-starts-and-process-roles) · [proving a store](#proving-a-store)
 - [Instance lifecycle](#instance-lifecycle)
 - [Retries and failure classification](#retries-and-failure-classification)
 - [Checkpoints and resumption](#checkpoints-and-resumption)
@@ -73,6 +73,7 @@ The repository contains a working runtime, API host, control plane, built-in exe
 - `InMemoryEventStore`
 - `InMemoryLogStore`
 - `InMemoryApprovalStore`
+- `InMemoryExternalRequestStore`
 - `InMemoryGatePolicyStore`
 - `InMemoryAuditStore`
 - `InMemoryAuditRecordStore`
@@ -84,7 +85,7 @@ The repository contains a working runtime, API host, control plane, built-in exe
 
 The store interfaces are the substitution boundary for durable infrastructure. A production deployment must provide shared, durable implementations before relying on process loss recovery or multiple replicas. `Prism.Flowline.Stores.SqlServer` supplies them for SQL Server, and the service host selects it when `Prism:SqlServer:ConnectionString` is set. Both the in-memory and the SQL Server stores pass every contract in `Prism.Flowline.Testing`. See [Proving a store](#proving-a-store).
 
-Known gap: the runner does not yet record a checkpoint id on the instance as a run progresses. An instance parked on an approval therefore re-runs its graph from the start after the decision, so the nodes before the gate run again. Resuming from a specific checkpoint works through the operator path: `POST /instances/{id}/rerun` with `mode: "resume"` and a `fromCheckpointId`.
+The runner records the checkpoint the engine commits after each superstep on the instance, and every continuation — after an approval, an answer to a request, a retry or a lost lease — resumes from it on whichever replica claims the instance. See [Checkpoints and resumption](#checkpoints-and-resumption).
 
 ## Architecture
 
@@ -1319,6 +1320,65 @@ The engine's own events from these executors are recorded too. See [Events from 
 
 The design and its reasoning are in the embedded-host design document. The adapter spike that settled what Agent Framework permits is in [`spikes/framework-executor-adapter/REPORT.md`](https://github.com/oss-brewers/Prism-Flowline/blob/master/spikes/framework-executor-adapter/REPORT.md).
 
+### Answering request ports
+
+An Agent Framework request port asks for something from outside the run: a user's input, a tool's
+approval, a value another system holds. When the engine raises the request, the runner records it in
+`IExternalRequestStore`, writes `request.pending` with the request id, the port id and the request's
+data, and the engine halts. The instance parks in `AwaitingInput` with no lease, at the checkpoint
+that holds the request, and `workflow.waiting` closes the stream for now.
+
+```csharp
+ControlResult result = await control.RespondAsync(instanceId, requestId,
+    JsonSerializer.SerializeToElement(new { answer = "cost centre 7" }), user, cancellationToken);
+// → request.answered; the instance is Dispatchable
+```
+
+Any replica may take the answer. It is stored, `request.answered` is written, and the instance is
+woken. Whichever replica claims it next resumes the run from the checkpoint, the engine raises the
+request again, the runner finds the stored answer and sends it, binding it to the response type the
+port declared. Nothing before the request runs again.
+
+| Rule | Why |
+| --- | --- |
+| One answer wins | A second answer to the same request returns `AlreadyAnswered` (`409`) and writes nothing |
+| An answer can arrive before the run parks | It finds the instance still running and cannot wake it; the run looks for answers after it parks and wakes itself |
+| A cancelled instance's requests are dropped | An answer to one is refused |
+| A request is announced once | The engine raises it again on every resume from a checkpoint that holds it; the record is what tells the runner it has already been asked |
+
+`GET /instances/{id}/requests` lists an instance's requests with their state, and
+`POST /instances/{id}/requests/{requestId}/response` answers one over HTTP.
+
+### Interactive starts and process roles
+
+A start writes a `Pending` row, and an idle dispatcher claims every 0.5 to 1.5 seconds. A start whose
+first event a user is waiting for claims its instance at once on the replica that accepted it:
+
+```csharp
+await launcher.StartAsync("chat", null,
+    new StartInstanceRequest { Context = input, ClaimImmediately = true }, tenantId, runId, cancellationToken);
+```
+
+The claim is the store's optimistic transition, so it races every replica's polling safely: one wins,
+and a claim that loses or finds this replica draining or full leaves an ordinary pending instance.
+`DispatcherService.TryClaimAsync(instanceId)` does the same for an instance woken by an answer or a
+decision. Neither needs the dispatcher's loop to run in that process; they need the runtime.
+
+A deployment that gives its processes roles runs only some background services in each:
+
+```csharp
+host.AddBackgroundServices(services =>
+{
+    services.None();
+    services.Dispatcher = true;        // this process runs instances (and drains its leases)
+});
+
+host.AddBackgroundServices(services => services.Dispatcher = false);   // sweepers and retention only
+```
+
+`Dispatcher`, `ApprovalExpiry`, `DomainEvents`, `DomainEventWaits` and `Retention` are on unless
+switched off; `AddBackgroundServices()` with no argument runs them all, as before.
+
 ### Proving a store
 
 A host that brings its own database brings its own stores. `Prism.Flowline.Testing` holds one contract per store interface: instances, events, approvals, gate policies, logs, audit, audit records, blobs, domain-event subscriptions, checkpoints and the cache. Each contract states as runnable cases the rules the interface remarks describe: optimistic transitions, terminal states that stay terminal, a claim that hands each instance to one replica under contention, gap-free event sequences, one winning decision.
@@ -1334,6 +1394,8 @@ foreach (ContractCase @case in contract.Cases)
 ```
 
 The package depends on `Prism.Flowline` alone and on no test framework or assertion library, so it runs under xunit 2 or 3, NUnit, MSTest or a console loop. A failed case throws `StoreContractException` naming the rule. Each case gets a fresh context with its own clock and its own tenant and ids, so a provider's whole suite can share one database. The package README walks through writing a provider's test class.
+
+The request-port store has its contract too (`ExternalRequestStoreContract`): a second raise keeps the first record, and of concurrent answers exactly one wins.
 
 Both stores in this repository are held to every contract. The in-memory stores run them in `Prism.Flowline.UnitTests`, and the SQL Server stores (`Prism.Flowline.Stores.SqlServer`) run them in `Prism.Flowline.StoreTests` on a Testcontainers SQL Server. The SQL Server run, the first time those stores were ever tested, found and fixed a dozen defects, from a claim that was not atomic to lease renewal that never checked the owner.
 
@@ -1425,7 +1487,16 @@ The overflow checkpoint store keeps small payloads inline and sends larger paylo
 
 Resumption rebuilds the workflow graph from the pinned definition and calls the framework resume path with the instance's `LatestCheckpointId`. A crash after an external side effect but before checkpoint commit can cause that executor to run again. This is intentional at-least-once behavior, not exactly-once execution.
 
-**Known gap.** The runner does not yet write `LatestCheckpointId` as checkpoints commit. Today it is set only by the operator resume path, `POST /instances/{id}/rerun` with `mode: "resume"` and a `fromCheckpointId` taken from `GET /instances/{id}/checkpoints`; that path resumes from the checkpoint exactly, on any replica. Every other continuation re-runs the graph from the start: after an approval, a retry, or a reclaimed lease. For an instance parked on a gate, the nodes before the gate run again. Keep their side effects idempotent until this is fixed.
+The runner writes `LatestCheckpointId` as each superstep's checkpoint commits, and every continuation resumes from it:
+
+| Continuation | Resumes from | Runs again |
+| --- | --- | --- |
+| An approval decided | The checkpoint before the superstep the gate parked in: a gate halts the engine before that superstep's checkpoint | The gated node, now with its decision, and any node that ran beside it in that superstep |
+| A request answered | The checkpoint of the superstep that raised the request, which still holds it | Nothing; the answer is sent as the engine raises the request again |
+| A retry after a failure | The last checkpoint before the failing superstep | The failing superstep |
+| A lease lost, a replica stopped or killed | The last checkpoint recorded before it stopped | The superstep it stopped in |
+
+A run that is told to stop — a lost lease, an operator's cancel, a replica shutting down — ends without writing anything that reads as an outcome; before, the engine's quiet end of stream was taken for a completed graph. `workflow.started` carries `resumed: true` on every claim that resumes. The operator path, `POST /instances/{id}/rerun` with `mode: "resume"` and a `fromCheckpointId` from `GET /instances/{id}/checkpoints`, still resumes from a checkpoint of the operator's choosing.
 
 ## Human approval gates
 
@@ -1551,10 +1622,11 @@ Important event types include:
 - `approval.requested`
 - `approval.decided`
 - `approval.expired`
-- `request.pending`
+- `request.pending` (request id, port id, the request's data), `request.answered`
+- `workflow.waiting` — the run parked with no process holding it: status, reason, the requests it waits for, the checkpoint it resumes from
 - `llm.completed`
 - `llm.delta` (transient — see below)
-- `agent.update` (transient), `agent.response` — from an Agent Framework agent in the graph
+- `agent.update` (transient unless the workflow stores them), `agent.response` — from an Agent Framework agent in the graph
 - `workflow.warning`
 - `custom.<name>` (workflow-defined, or an engine event with no name of its own — see below)
 - `event.triggered`, `event.delivered`, `event.wait_expired`
@@ -1664,7 +1736,7 @@ A transient event takes no sequence number and is written to SSE without an `id:
 
 Streaming is opt-in per node via `LlmOptions.StreamDeltas`, which defaults to `false`.
 
-`agent.update` is transient in the same way: one per streamed update from an Agent Framework agent, with the full answer stored once as `agent.response`.
+`agent.update` is transient in the same way by default: one per streamed update from an Agent Framework agent, with the full answer stored once as `agent.response`. A workflow whose readers must be able to replay the fragments — a client that reconnects mid-answer, a host that replays a run's history — sets `NotificationPolicy.LogAgentUpdates = true`; each update is then a durable, sequenced event like any other.
 
 ### Events from framework executors
 
@@ -1673,13 +1745,14 @@ The run loop records or streams every event the engine raises; none is dropped. 
 | Engine event | Recorded as | Delivery |
 | --- | --- | --- |
 | `SuperStepStartedEvent`, `SuperStepCompletedEvent` | `superstep.started`, `superstep.completed` | Stored |
-| `AgentResponseUpdateEvent` | `agent.update` — `executorId`, `text`, `role`, `messageId` | Stream only, no sequence number, like `llm.delta` |
+| `AgentResponseUpdateEvent` | `agent.update` — `executorId`, `text`, `role`, `messageId`, and `contents`: each content with its `$type` (text, reasoning, function call, function result) | Stream only, no sequence number, like `llm.delta`; stored when the workflow sets `LogAgentUpdates` |
 | `AgentResponseEvent` | `agent.response` — `executorId`, `text`, `usage` when reported. It is the run's result if the agent ends the graph | Stored |
 | `WorkflowOutputEvent` | `workflow.output` | Stored |
 | `WorkflowWarningEvent`, `SubworkflowWarningEvent` | `workflow.warning` — `message`, and `subworkflowId` for the latter | Stored |
 | `SubworkflowErrorEvent` | `executor.failed` against the sub-workflow's node, then the workflow's failure classification | Stored |
 | `WorkflowStartedEvent`, and the framework's internal halt signals | Nothing: Flowline records its own `workflow.started`, and a halt is how a gate parks | — |
-| Any other event, including an executor's own `WorkflowEvent` or `ExecutorEvent` subclass | `custom.<type-name-in-kebab-case>` (`ShipmentBookedEvent` becomes `custom.shipment-booked`) with `executorId`, `eventType` and the serialised `data` | Stored |
+| `RequestInfoEvent` | `request.pending`, once per request; the run then parks (see [Answering request ports](#answering-request-ports)) | Stored |
+| Any other event, including an executor's own `WorkflowEvent` or `ExecutorEvent` subclass | `custom.<type-name-in-kebab-case>` (`ShipmentBookedEvent` becomes `custom.shipment-booked`) with `executorId`, `eventType`, the serialised `data`, and `properties`: every public property of the event, named as its type names them, when it serialises | Stored |
 
 The fallback uses the same `custom.` prefix as `Runtime.Notify`, so an executor's own events cannot shadow a framework event. They are also redacted like any payload, and they honour the workflow's notification policy. A test enumerates the public event types of the pinned Agent Framework version, so an upgrade that adds one fails until someone decides how to record it.
 
@@ -1853,6 +1926,7 @@ Unknown workflow, version, or executor returns `404`. A raw node or an unsupport
 | `GET` | `/instances/{id}/graph` | Retrieve the workflow graph representation |
 | `GET` | `/instances/{id}/logs` | Query instance logs |
 | `GET` | `/instances/{id}/checkpoints` | Inspect checkpoint metadata |
+| `GET` | `/instances/{id}/requests` | List the requests the run raised through request ports, with their state and answers |
 | `GET` | `/instances/{id}/events/history` | Read persisted event history |
 | `GET` | `/instances/{id}/events` | Subscribe to live SSE events |
 | `GET` | `/v2/workflows/{name}/instances/{id}/events` | The event log, scoped and attributed by workflow |
@@ -1930,6 +2004,7 @@ recorded into come back with an empty `entries` array rather than being omitted.
 | `POST` | `/instances/{id}/rerun` | Create a new run based on an existing instance |
 | `POST` | `/instances/{id}/suspend` | Park an instance |
 | `POST` | `/instances/{id}/resume` | Wake a suspended or waiting instance |
+| `POST` | `/instances/{id}/requests/{requestId}/response` | Answer a request the run raised through a request port; `409` if it was already answered |
 
 Control operations are instance-state dependent. The API returns conflict responses when an operation cannot be applied to the current state.
 
@@ -2132,7 +2207,7 @@ The shared-store branch is the production target. The in-memory branch is useful
 
 ### Graceful drain
 
-The dispatch layer has a drain service. During shutdown it stops new lease claims, waits for active instances up to the configured grace period, and then completes shutdown. Configure `Drain.GraceSeconds` to cover normal in-flight work without making deployments unnecessarily slow.
+The dispatch layer has a drain service, registered with the dispatcher. During shutdown it stops new lease claims, waits for active instances up to the configured grace period, and then completes shutdown. A process that runs no dispatcher (`AddBackgroundServices(s => s.Dispatcher = false)`) has nothing to drain. Configure `Drain.GraceSeconds` to cover normal in-flight work without making deployments unnecessarily slow.
 
 ### Observability
 
@@ -2289,7 +2364,7 @@ Implement `IWorkflowDefinitionSource` and register it with `AddWorkflowSource` w
 
 ### Custom persistence
 
-Implement the store interfaces used by `AddWorkflowHost`, including instance, event, log, approval, gate policy, audit, audit record, blob, and checkpoint contracts. `Prism.Flowline.Stores.SqlServer` is a complete worked example. Then prove the implementation against `OssBrewers.Prism.Flowline.Testing`, which states each of the invariants below, and more, as runnable cases (see [Proving a store](#proving-a-store)). In summary:
+Implement the store interfaces used by `AddWorkflowHost`, including instance, event, log, approval, request-port request, gate policy, audit, audit record, blob, and checkpoint contracts. `Prism.Flowline.Stores.SqlServer` is a complete worked example. Then prove the implementation against `OssBrewers.Prism.Flowline.Testing`, which states each of the invariants below, and more, as runnable cases (see [Proving a store](#proving-a-store)). In summary:
 
 - Instance updates use optimistic concurrency.
 - Terminal state is not overwritten by a losing writer.
@@ -2297,6 +2372,7 @@ Implement the store interfaces used by `AddWorkflowHost`, including instance, ev
 - Event sequence values are unique and ordered per instance.
 - Checkpoint indexes are returned in the order expected by `CheckpointManager`.
 - Approval decisions are single-winner and quorum-aware.
+- A request-port request is recorded once, and answered once.
 - Audit record entries are unique per `(instance, section kind, key)`, so a re-record replaces.
 
 ### Custom audit record storage

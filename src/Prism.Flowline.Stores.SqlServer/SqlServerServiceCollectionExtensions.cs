@@ -46,6 +46,7 @@ public static class SqlServerServiceCollectionExtensions
         Replace<IEventStore, SqlServerEventStore>(services);
         Replace<ILogStore, SqlServerLogStore>(services);
         Replace<IApprovalStore, SqlServerApprovalStore>(services);
+        Replace<IExternalRequestStore, SqlServerExternalRequestStore>(services);
         Replace<IGatePolicyStore, SqlServerGatePolicyStore>(services);
         Replace<IAuditStore, SqlServerAuditStore>(services);
         Replace<IBlobStore, SqlServerBlobStore>(services);

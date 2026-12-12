@@ -253,6 +253,70 @@ public class DispatcherServiceTests
         (await _instances.GetAsync("i1", default))!.LeaseOwner.Should().BeNull();
     }
 
+    [Fact]
+    public async Task A_targeted_claim_takes_one_pending_instance_now_and_runs_it()
+    {
+        await _instances.CreateAsync(TestFactory.CreateRequest("i1"), default);
+        await _instances.CreateAsync(TestFactory.CreateRequest("i2"), default);
+        var factory = new RecordingRunnerFactory();
+        DispatcherService dispatcher = Build(factory);
+
+        bool claimed = await dispatcher.TryClaimAsync("i2", default);
+        await WaitUntilAsync(() => factory.Seen.Contains("i2"));
+
+        claimed.Should().BeTrue();
+        factory.Seen.Should().Equal(["i2"], "only the instance asked for is claimed, without a poll");
+        (await _instances.GetAsync("i1", default))!.LeaseOwner.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task A_targeted_claim_loses_to_a_replica_that_claimed_first()
+    {
+        await _instances.CreateAsync(TestFactory.CreateRequest("i1"), default);
+        await _instances.ClaimAsync("replica-2", 1, TimeSpan.FromMinutes(5), _clock.GetUtcNow(), default);
+        var factory = new RecordingRunnerFactory();
+
+        bool claimed = await Build(factory).TryClaimAsync("i1", default);
+
+        claimed.Should().BeFalse();
+        factory.Seen.Should().BeEmpty();
+        (await _instances.GetAsync("i1", default))!.LeaseOwner.Should().Be("replica-2");
+    }
+
+    [Fact]
+    public async Task A_targeted_claim_refuses_while_draining_or_full_and_leaves_the_instance_pending()
+    {
+        await _instances.CreateAsync(TestFactory.CreateRequest("i1"), default);
+        DispatcherService draining = Build(new RecordingRunnerFactory());
+        draining.StopClaiming();
+        var limiter = new ConcurrencyLimiter(1);
+        limiter.TryTake("wf", out _);
+
+        (await draining.TryClaimAsync("i1", default)).Should().BeFalse();
+        (await Build(new RecordingRunnerFactory(), limiter).TryClaimAsync("i1", default)).Should().BeFalse();
+        (await _instances.GetAsync("i1", default))!.Status.Should().Be(InstanceStatus.Pending);
+        limiter.InFlight.Should().Be(1, "a refused claim hands back the slot it took");
+    }
+
+    [Fact]
+    public async Task A_targeted_claim_of_an_instance_that_is_not_claimable_does_nothing()
+    {
+        await _instances.CreateAsync(TestFactory.CreateRequest("i1"), default);
+        await _instances.UpdateAsync("i1", m => m.Status = InstanceStatus.AwaitingInput, default);
+
+        (await Build(new RecordingRunnerFactory()).TryClaimAsync("i1", default)).Should().BeFalse();
+        (await Build(new RecordingRunnerFactory()).TryClaimAsync("missing", default)).Should().BeFalse();
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!condition())
+        {
+            await Task.Delay(10, patience.Token);
+        }
+    }
+
     private sealed class RecordingRunnerFactory : IWorkflowRunnerFactory
     {
         public System.Collections.Concurrent.ConcurrentBag<string> Seen { get; } = [];

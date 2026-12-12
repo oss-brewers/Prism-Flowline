@@ -7,15 +7,15 @@
   <PropertyGroup Label="Package">
     <IsPackable>true</IsPackable>
     <PackageId>OssBrewers.Prism.Flowline.Testing</PackageId>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Title>Prism Flowline - store contract for provider authors</Title>
     <Authors>Najaf Shaikh</Authors>
     <Company>oss-brewers</Company>
     <Product>Prism Flowline</Product>
     <Description>
       The rules every Prism.Flowline store must keep, written once and runnable against any
-      implementation: instances, events, logs, approvals, gate policies, audit, audit records, blobs,
-      domain-event subscriptions, checkpoints and the cache. Each contract is a plain class whose
+      implementation: instances, events, logs, approvals, request-port requests, gate policies, audit, audit records,
+      blobs, domain-event subscriptions, checkpoints and the cache. Each contract is a plain class whose
       cases are ordinary methods, so a provider's test project runs them under whichever test
       framework it already uses. Depends on Prism.Flowline and nothing else.
     </Description>

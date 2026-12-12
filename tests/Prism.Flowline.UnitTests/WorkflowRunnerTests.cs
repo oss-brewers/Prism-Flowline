@@ -23,7 +23,15 @@ public class WorkflowRunnerTests
     private readonly InMemoryLogStore _logs = new();
     private readonly NotificationSequencer _sequencer = new();
 
-    public WorkflowRunnerTests() => _instances = new InMemoryInstanceStore(_clock);
+    // One checkpoint store for every runner a test builds, as a host shares one across replicas: a
+    // resume finds the checkpoint the previous run recorded on the instance.
+    private readonly OverflowCheckpointStore _checkpoints;
+
+    public WorkflowRunnerTests()
+    {
+        _instances = new InMemoryInstanceStore(_clock);
+        _checkpoints = new OverflowCheckpointStore(clock: _clock);
+    }
 
     private WorkflowRunner Build(
         IWorkflowDefinition definition,
@@ -38,7 +46,7 @@ public class WorkflowRunnerTests
             Events = new DirectNotificationSink(_events),
             Sequencer = _sequencer,
             Pipelines = pipelines ?? new MiddlewarePipelineFactory(),
-            Checkpoints = new OverflowCheckpointStore(clock: _clock),
+            Checkpoints = _checkpoints,
             Approvals = _approvals,
             ApprovalService = approvals,
             Logs = _logs,

@@ -105,6 +105,12 @@ public sealed class DispatcherService : BackgroundService
 
     private volatile bool _claiming = true;
 
+    /// <summary>
+    /// Cancelled when the service stops. Runs claimed by <see cref="TryClaimAsync"/> are started
+    /// outside the polling loop, and stop with the service as the polled ones do.
+    /// </summary>
+    private readonly CancellationTokenSource _stopping = new();
+
     public DispatcherService(
         IInstanceStore instances,
         IWorkflowRunnerFactory runners,
@@ -129,6 +135,83 @@ public sealed class DispatcherService : BackgroundService
     public string ReplicaId => _replicaId;
 
     public void StopClaiming() => _claiming = false;
+
+    /// <summary>
+    /// Claims one instance now, on this replica, and starts running it — the dispatcher's polling
+    /// loop remains for everything else. Returns false, starting nothing, when this replica is
+    /// draining or full, when the instance is not claimable, or when another replica claimed it first.
+    /// </summary>
+    /// <remarks>
+    /// For an interactive start, whose first event should not wait for the next poll: an idle
+    /// dispatcher claims every 0.5 to 1.5 seconds. The claim is the store's optimistic transition
+    /// out of a claimable status, so it races the polling claims of every replica safely: exactly one
+    /// wins. It does not need this replica to run the dispatcher's loop; it needs only the runtime.
+    /// The run is not awaited: it continues in the background until it completes or parks, under a
+    /// lease renewed as the polled runs' are.
+    /// </remarks>
+    public async Task<bool> TryClaimAsync(string instanceId, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(instanceId);
+
+        if (!_claiming || _stopping.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        WorkflowInstance? current = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        DateTimeOffset now = _clock.GetUtcNow();
+        if (current is null
+            || !current.Status.IsClaimable()
+            || (current.Status == InstanceStatus.RetryScheduled && current.NextRetryAt > now)
+            || current.LeaseExpiresAt > now)
+        {
+            return false;
+        }
+
+        if (!_limiter.TryTake(current.WorkflowName, out IDisposable? slot))
+        {
+            return false;
+        }
+
+        bool claimed = await _instances.TryTransitionAsync(instanceId, current.Status, InstanceStatus.Running, m =>
+        {
+            m.LeaseOwner = _replicaId;
+            m.LeaseExpiresAt = now + _options.Lease.Duration;
+            m.StartedAt = current.StartedAt ?? now;
+            m.ClearNextRetryAt = true;
+        }, cancellationToken).ConfigureAwait(false);
+
+        WorkflowInstance? leased = claimed
+            ? await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (leased is null || leased.LeaseOwner != _replicaId)
+        {
+            slot!.Dispose();
+            return false;
+        }
+
+        _ = RunLeasedAsync(leased, slot!, _stopping.Token);
+        return true;
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await _stopping.CancelAsync().ConfigureAwait(false);
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public override void Dispose()
+    {
+        // A process that never ran this as a hosted service still stops what it claimed directly.
+        if (!_stopping.IsCancellationRequested)
+        {
+            _stopping.Cancel();
+        }
+
+        _stopping.Dispose();
+        base.Dispose();
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

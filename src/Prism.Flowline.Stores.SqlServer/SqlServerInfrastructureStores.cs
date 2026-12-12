@@ -323,6 +323,114 @@ public sealed class SqlServerApprovalStore(IDbContextFactory<PrismDbContext> fac
     };
 }
 
+/// <summary>
+/// Request-port questions and answers, one JSON row per request keyed by instance and request id.
+/// </summary>
+/// <remarks>
+/// The key is the uniqueness rule: a request raised again on resume finds its row and keeps it. An
+/// answer is a read-modify-write of that row under its rowversion, so of two concurrent answers one
+/// writes and the other re-reads, finds the request answered, and is refused.
+/// </remarks>
+public sealed class SqlServerExternalRequestStore(IDbContextFactory<PrismDbContext> factory) : IExternalRequestStore
+{
+    private const string Kind = "request";
+
+    public async ValueTask<ExternalRequestRecord> AddAsync(ExternalRequestRecord request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (await GetAsync(request.InstanceId, request.RequestId, cancellationToken) is { } existing)
+        {
+            return existing;
+        }
+
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        db.JsonRows.Add(new JsonRow
+        {
+            Kind = Kind, Key = Key(request.InstanceId, request.RequestId), Payload = JsonSerializer.Serialize(request), UpdatedAt = request.CreatedAt
+        });
+
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            return request;
+        }
+        catch (DbUpdateException)
+        {
+            // Another writer added the same request first; theirs is the record.
+            return await GetAsync(request.InstanceId, request.RequestId, cancellationToken) ?? throw new InvalidOperationException(
+                $"Request '{request.RequestId}' of '{request.InstanceId}' could not be recorded.");
+        }
+    }
+
+    public async ValueTask<ExternalRequestRecord?> GetAsync(string instanceId, string requestId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string key = Key(instanceId, requestId);
+        JsonRow? row = await db.JsonRows.AsNoTracking().SingleOrDefaultAsync(item => item.Kind == Kind && item.Key == key, cancellationToken);
+        return row is null ? null : JsonSerializer.Deserialize<ExternalRequestRecord>(row.Payload);
+    }
+
+    public async ValueTask<IReadOnlyList<ExternalRequestRecord>> ListForInstanceAsync(string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string prefix = instanceId + ":";
+        List<string> payloads = await db.JsonRows.AsNoTracking()
+            .Where(item => item.Kind == Kind && item.Key.StartsWith(prefix))
+            .Select(item => item.Payload)
+            .ToListAsync(cancellationToken);
+        return [.. payloads.Select(payload => JsonSerializer.Deserialize<ExternalRequestRecord>(payload)!).OrderBy(request => request.CreatedAt)];
+    }
+
+    public ValueTask<bool> TryAnswerAsync(
+        string instanceId, string requestId, string responseJson, string answeredBy, DateTimeOffset answeredAt,
+        CancellationToken cancellationToken)
+        => TryChangeAsync(instanceId, requestId, request => request.State == ExternalRequestState.Pending
+            ? request with { State = ExternalRequestState.Answered, ResponseJson = responseJson, AnsweredBy = answeredBy, AnsweredAt = answeredAt }
+            : null, cancellationToken);
+
+    public async ValueTask CancelForInstanceAsync(string instanceId, CancellationToken cancellationToken)
+    {
+        foreach (ExternalRequestRecord request in await ListForInstanceAsync(instanceId, cancellationToken))
+        {
+            await TryChangeAsync(instanceId, request.RequestId, current => current.State == ExternalRequestState.Pending
+                ? current with { State = ExternalRequestState.Cancelled }
+                : null, cancellationToken);
+        }
+    }
+
+    // The log store's separator: instance ids are generated and never contain it.
+    private static string Key(string instanceId, string requestId) => instanceId + ":" + requestId;
+
+    private async ValueTask<bool> TryChangeAsync(
+        string instanceId, string requestId, Func<ExternalRequestRecord, ExternalRequestRecord?> change, CancellationToken cancellationToken)
+    {
+        const int attempts = 64;
+        string key = Key(instanceId, requestId);
+        for (int attempt = 1; ; attempt++)
+        {
+            await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+            JsonRow? row = await db.JsonRows.SingleOrDefaultAsync(item => item.Kind == Kind && item.Key == key, cancellationToken);
+            if (row is null) return false;
+
+            ExternalRequestRecord? changed = change(JsonSerializer.Deserialize<ExternalRequestRecord>(row.Payload)!);
+            if (changed is null) return false;
+
+            row.Payload = JsonSerializer.Serialize(changed);
+            row.UpdatedAt = DateTimeOffset.UtcNow;
+
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+                return true;
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < attempts)
+            {
+                // Another writer changed the request between the read and the write; read it again.
+            }
+        }
+    }
+}
+
 /// <remarks>
 /// <para>
 /// The index is oldest first, ordered by commit time and then by key. Ids are monotonic, so the key

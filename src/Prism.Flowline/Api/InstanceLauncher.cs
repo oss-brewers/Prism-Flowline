@@ -25,6 +25,14 @@ public sealed record StartInstanceRequest
     public JsonElement? Context { get; init; }
     public string? CorrelationId { get; init; }
     public int? MaxAttempts { get; init; }
+
+    /// <summary>
+    /// Claims the new instance at once on the replica that accepted the start, rather than leaving it
+    /// for the next poll of any replica's dispatcher. For interactive starts, whose first event a
+    /// user is waiting for. Ignored for a duplicate start, and when this replica is draining or full:
+    /// the instance then waits for a dispatcher like any other.
+    /// </summary>
+    public bool ClaimImmediately { get; init; }
 }
 
 public interface IInstanceLauncher
@@ -45,12 +53,15 @@ public sealed class InstanceLauncher : IInstanceLauncher
     private readonly IWorkflowRegistry _registry;
     private readonly IInstanceStore _instances;
     private readonly TimeProvider _clock;
+    private readonly Dispatch.DispatcherService? _dispatcher;
 
-    public InstanceLauncher(IWorkflowRegistry registry, IInstanceStore instances, TimeProvider? clock = null)
+    public InstanceLauncher(
+        IWorkflowRegistry registry, IInstanceStore instances, TimeProvider? clock = null, Dispatch.DispatcherService? dispatcher = null)
     {
         _registry = registry;
         _instances = instances;
         _clock = clock ?? TimeProvider.System;
+        _dispatcher = dispatcher;
     }
 
     public async Task<StartResult> StartAsync(
@@ -109,6 +120,14 @@ public sealed class InstanceLauncher : IInstanceLauncher
             IdempotencyKey = idempotencyKey,
             MaxAttempts = request.MaxAttempts ?? 5
         }, cancellationToken).ConfigureAwait(false);
+
+        // The row is durable first, as for every start: a claim that fails or loses a race leaves an
+        // ordinary pending instance for the dispatchers.
+        if (request.ClaimImmediately && _dispatcher is not null
+            && await _dispatcher.TryClaimAsync(instance.InstanceId, cancellationToken).ConfigureAwait(false))
+        {
+            instance = await _instances.GetAsync(instance.InstanceId, cancellationToken).ConfigureAwait(false) ?? instance;
+        }
 
         return new StartResult(StartResultKind.Accepted, instance);
     }

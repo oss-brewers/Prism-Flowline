@@ -92,20 +92,85 @@ public sealed class WorkflowHostBuilder
     }
 
     /// <summary>Runs the dispatcher, the expiry sweepers and the broker router in this process.</summary>
-    public WorkflowHostBuilder AddBackgroundServices()
+    public WorkflowHostBuilder AddBackgroundServices() => AddBackgroundServices(_ => { });
+
+    /// <summary>
+    /// Runs the background services <paramref name="select"/> leaves switched on. Every one is on
+    /// unless switched off, so <c>AddBackgroundServices(s =&gt; s.Retention = false)</c> is everything
+    /// but retention.
+    /// </summary>
+    /// <remarks>
+    /// For a deployment that gives its processes roles: claiming and running instances on one kind
+    /// of process, sweeping on another, and neither on the processes that only serve the API. A
+    /// service switched off here is not registered at all, so it costs nothing and holds nothing.
+    /// Starts are accepted whatever is switched off; without the dispatcher an instance waits for a
+    /// process that runs one, or for <see cref="StartInstanceRequest.ClaimImmediately"/>.
+    /// </remarks>
+    public WorkflowHostBuilder AddBackgroundServices(Action<BackgroundServiceSelection> select)
     {
-        Services.TryAddSingleton<LeaseManager>();
-        Services.AddHostedService(sp => sp.GetRequiredService<DispatcherService>());
-        Services.AddHostedService<ExpirySweeperService>();
-        Services.AddSingleton<DomainEventDispatcher>();
-        Services.AddHostedService(sp => sp.GetRequiredService<DomainEventDispatcher>());
-        Services.AddHostedService<DomainEventWaitSweeper>();
-        Services.AddHostedService<RetentionService>();
-        Services.AddSingleton<DrainService>();
-        Services.AddHostedService(sp => sp.GetRequiredService<DrainService>());
+        ArgumentNullException.ThrowIfNull(select);
+        var selection = new BackgroundServiceSelection();
+        select(selection);
+
+        if (selection.Dispatcher)
+        {
+            // The drain belongs with the dispatcher: it stops claiming and hands back the leases
+            // this process holds, and a process that claims nothing holds none.
+            Services.TryAddSingleton<LeaseManager>();
+            Services.AddHostedService(sp => sp.GetRequiredService<DispatcherService>());
+            Services.TryAddSingleton<DrainService>();
+            Services.AddHostedService(sp => sp.GetRequiredService<DrainService>());
+        }
+
+        if (selection.ApprovalExpiry)
+        {
+            Services.AddHostedService<ExpirySweeperService>();
+        }
+
+        if (selection.DomainEvents)
+        {
+            Services.TryAddSingleton<DomainEventDispatcher>();
+            Services.AddHostedService(sp => sp.GetRequiredService<DomainEventDispatcher>());
+        }
+
+        if (selection.DomainEventWaits)
+        {
+            Services.AddHostedService<DomainEventWaitSweeper>();
+        }
+
+        if (selection.Retention)
+        {
+            Services.AddHostedService<RetentionService>();
+        }
+
         return this;
     }
+}
 
+/// <summary>Which background services <see cref="WorkflowHostBuilder.AddBackgroundServices(Action{BackgroundServiceSelection})"/> runs.</summary>
+public sealed class BackgroundServiceSelection
+{
+    /// <summary>Claims instances and runs them, and drains this process's leases on shutdown.</summary>
+    public bool Dispatcher { get; set; } = true;
+
+    /// <summary>Applies approval expiry policy.</summary>
+    public bool ApprovalExpiry { get; set; } = true;
+
+    /// <summary>Delivers domain events to the workflows that start or wake on them.</summary>
+    public bool DomainEvents { get; set; } = true;
+
+    /// <summary>Expires domain-event waits that ran past their time.</summary>
+    public bool DomainEventWaits { get; set; } = true;
+
+    /// <summary>Prunes instances, checkpoints and audit entries past their retention.</summary>
+    public bool Retention { get; set; } = true;
+
+    /// <summary>Every service off: a starting point for a process that runs one or two.</summary>
+    public BackgroundServiceSelection None()
+    {
+        Dispatcher = ApprovalExpiry = DomainEvents = DomainEventWaits = Retention = false;
+        return this;
+    }
 }
 
 public static class HostBuilderExtensions
@@ -137,6 +202,7 @@ public static class HostBuilderExtensions
         services.TryAddSingleton<IEventStore, InMemoryEventStore>();
         services.TryAddSingleton<ILogStore, InMemoryLogStore>();
         services.TryAddSingleton<IApprovalStore, InMemoryApprovalStore>();
+        services.TryAddSingleton<IExternalRequestStore, InMemoryExternalRequestStore>();
         services.TryAddSingleton<IGatePolicyStore, InMemoryGatePolicyStore>();
         services.TryAddSingleton<IAuditStore, InMemoryAuditStore>();
         services.TryAddSingleton<IAuditRecordStore, InMemoryAuditRecordStore>();
@@ -276,6 +342,7 @@ internal sealed class WorkflowRunnerFactory : IWorkflowRunnerFactory
         Checkpoints = _services.GetRequiredService<ICheckpointStore<JsonElement>>(),
         Approvals = _services.GetRequiredService<IApprovalStore>(),
         ApprovalService = _services.GetRequiredService<IApprovalService>(),
+        ExternalRequests = _services.GetService<IExternalRequestStore>(),
         GatePolicies = _services.GetRequiredService<IGatePolicyStore>(),
         Audit = _services.GetRequiredService<IAuditStore>(),
         AuditRecords = _services.GetRequiredService<IAuditRecordStore>(),

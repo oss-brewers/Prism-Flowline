@@ -31,6 +31,46 @@ public sealed class NotificationSequencer
     public void Seed(string instanceId, long lastSequence)
         => _counters[instanceId] = new StrongBox { Value = lastSequence };
 
+    /// <summary>
+    /// Raises the counter to at least <paramref name="lastSequence"/>, never lowering it.
+    /// </summary>
+    /// <remarks>
+    /// For a writer outside the run — a control action, a decision, an answer — which may act on an
+    /// instance another replica has been running. Its own counter for that instance is stale or
+    /// absent; seeded from the store's highest sequence first, its event follows the run's instead of
+    /// taking a number already used. Never lowering keeps numbers this replica has handed out but
+    /// not yet written.
+    /// </remarks>
+    public void SeedAtLeast(string instanceId, long lastSequence)
+    {
+        StrongBox box = _counters.GetOrAdd(instanceId, _ => new StrongBox());
+        long current = Interlocked.Read(ref box.Value);
+        while (current < lastSequence)
+        {
+            long seen = Interlocked.CompareExchange(ref box.Value, lastSequence, current);
+            if (seen == current)
+            {
+                return;
+            }
+
+            current = seen;
+        }
+    }
+
+    /// <summary>
+    /// The next sequence for a writer outside the run: seeded from the store's highest sequence when
+    /// a store is given, then taken.
+    /// </summary>
+    public async ValueTask<long> NextAfterStoredAsync(string instanceId, IEventStore? store, CancellationToken cancellationToken)
+    {
+        if (store is not null)
+        {
+            SeedAtLeast(instanceId, await store.MaxSequenceAsync(instanceId, cancellationToken).ConfigureAwait(false));
+        }
+
+        return Next(instanceId);
+    }
+
     public void Forget(string instanceId) => _counters.TryRemove(instanceId, out _);
 
     private sealed class StrongBox

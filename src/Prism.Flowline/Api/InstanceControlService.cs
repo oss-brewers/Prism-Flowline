@@ -12,7 +12,10 @@ public enum ControlResultKind
     AlreadyTerminal,
     NotResumable,
     InvalidState,
-    UnknownWorkflow
+    UnknownWorkflow,
+
+    /// <summary>The request was already answered, and the answer given stands.</summary>
+    AlreadyAnswered
 }
 
 public sealed record ControlResult(ControlResultKind Kind, WorkflowInstance? Instance = null, string? Detail = null)
@@ -41,6 +44,20 @@ public interface IInstanceControl
     Task<ControlResult> SuspendAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
 
     Task<ControlResult> ResumeSuspendedAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Answers a request the instance's run raised through a request port. The answer is stored and
+    /// the instance woken; whichever replica claims it next resumes the run from the checkpoint that
+    /// holds the request and hands it the answer.
+    /// </summary>
+    /// <remarks>
+    /// Single-winner: a second answer to the same request changes nothing and returns
+    /// <see cref="ControlResultKind.AlreadyAnswered"/>. An answer is bound to the type the port
+    /// expects when the run takes it, not here; one that does not bind fails the run as any executor
+    /// failure would.
+    /// </remarks>
+    Task<ControlResult> RespondAsync(
+        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -57,6 +74,8 @@ public sealed class InstanceControlService : IInstanceControl
     private readonly IWorkflowRegistry _registry;
     private readonly ICheckpointDescriber? _checkpoints;
     private readonly IControlChannel? _control;
+    private readonly IExternalRequestStore? _requests;
+    private readonly IEventStore? _eventStore;
     private readonly TimeProvider _clock;
 
     public InstanceControlService(
@@ -68,7 +87,9 @@ public sealed class InstanceControlService : IInstanceControl
         IWorkflowRegistry registry,
         ICheckpointDescriber? checkpoints = null,
         TimeProvider? clock = null,
-        IControlChannel? control = null)
+        IControlChannel? control = null,
+        IExternalRequestStore? requests = null,
+        IEventStore? eventStore = null)
     {
         _instances = instances;
         _approvals = approvals;
@@ -78,6 +99,8 @@ public sealed class InstanceControlService : IInstanceControl
         _registry = registry;
         _checkpoints = checkpoints;
         _control = control;
+        _requests = requests;
+        _eventStore = eventStore;
         _clock = clock ?? TimeProvider.System;
     }
 
@@ -138,8 +161,13 @@ public sealed class InstanceControlService : IInstanceControl
         // to completion — committing side effects — while the row reads Cancelled.
         await SignalAsync(instanceId, ControlActions.Cancel, reason, cancellationToken).ConfigureAwait(false);
 
-        // Orphaned approvals would otherwise sit in queues forever.
+        // Orphaned approvals would otherwise sit in queues forever, and an answer to a cancelled
+        // instance's request would be accepted for nothing.
         await _approvals.CancelForInstanceAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        if (_requests is not null)
+        {
+            await _requests.CancelForInstanceAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        }
 
         await EmitAsync(instance, WorkflowEventTypes.InstanceCancelled, new
         {
@@ -348,12 +376,77 @@ public sealed class InstanceControlService : IInstanceControl
         return ControlResult.Accepted(updated!);
     }
 
-    private ValueTask EmitAsync(WorkflowInstance instance, string eventType, object payload, CancellationToken cancellationToken)
-        => _events.PublishAsync(
+    public async Task<ControlResult> RespondAsync(
+        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
+
+        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        if (instance is null)
+        {
+            return new ControlResult(ControlResultKind.NotFound);
+        }
+
+        if (instance.Status.IsTerminal())
+        {
+            return new ControlResult(ControlResultKind.AlreadyTerminal, instance, $"Instance is already {instance.Status}.");
+        }
+
+        if (_requests is null)
+        {
+            return new ControlResult(ControlResultKind.InvalidState, instance,
+                "No request store is registered, so requests cannot be answered.");
+        }
+
+        ExternalRequestRecord? request = await _requests.GetAsync(instanceId, requestId, cancellationToken).ConfigureAwait(false);
+        if (request is null)
+        {
+            return new ControlResult(ControlResultKind.NotFound, instance, $"Instance has no request '{requestId}'.");
+        }
+
+        string actor = ActorOf(user);
+        bool accepted = request.State == ExternalRequestState.Pending && await _requests
+            .TryAnswerAsync(instanceId, requestId, response.GetRawText(), actor, _clock.GetUtcNow(), cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!accepted)
+        {
+            ExternalRequestRecord? current = await _requests.GetAsync(instanceId, requestId, cancellationToken).ConfigureAwait(false);
+            return current?.State == ExternalRequestState.Cancelled
+                ? new ControlResult(ControlResultKind.InvalidState, instance, "The request was dropped with its instance.")
+                : new ControlResult(ControlResultKind.AlreadyAnswered, instance, "The request was already answered.");
+        }
+
+        await EmitAsync(instance, WorkflowEventTypes.RequestAnswered, new
+        {
+            requestId,
+            portId = request.PortId,
+            actor
+        }, cancellationToken).ConfigureAwait(false);
+
+        await AuditAsync("instance.request.respond", instanceId, user, requestId, cancellationToken).ConfigureAwait(false);
+
+        // Wake it. If the run that asked has not parked yet, this finds it Running and does nothing;
+        // that run looks for answers once it has parked, and wakes itself.
+        await _instances.TryTransitionAsync(
+            instanceId, InstanceStatus.AwaitingInput, InstanceStatus.Dispatchable, m => m.ClearLease = true, cancellationToken)
+            .ConfigureAwait(false);
+
+        WorkflowInstance? updated = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        return ControlResult.Accepted(updated!);
+    }
+
+    /// <summary>
+    /// Writes an event on the instance's own stream. The instance may be running on another replica,
+    /// so the sequence is taken after the stored ones, not from this replica's counter alone.
+    /// </summary>
+    private async ValueTask EmitAsync(WorkflowInstance instance, string eventType, object payload, CancellationToken cancellationToken)
+        => await _events.PublishAsync(
             NotificationFactory.Create(
-                instance.InstanceId, _sequencer.Next(instance.InstanceId), eventType, payload,
-                tenantId: instance.TenantId, at: _clock.GetUtcNow()),
-            cancellationToken);
+                instance.InstanceId,
+                await _sequencer.NextAfterStoredAsync(instance.InstanceId, _eventStore, cancellationToken).ConfigureAwait(false),
+                eventType, payload, tenantId: instance.TenantId, at: _clock.GetUtcNow()),
+            cancellationToken).ConfigureAwait(false);
 
     private ValueTask AuditAsync(string action, string instanceId, ClaimsPrincipal? user, string? reason, CancellationToken cancellationToken)
         => _audit.WriteAsync(new AuditEntry

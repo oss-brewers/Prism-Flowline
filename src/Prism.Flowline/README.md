@@ -117,16 +117,19 @@ var approve = ctx.Gate<OrderContext>("approve-dispatch", gate => gate.Mode(Execu
 var dispatch = ctx.RawNode(agent.BindAsExecutor());
 ```
 
-Every event the engine raises is recorded. Agent output streams as `agent.update`, complete
-responses are stored as `agent.response`, and an executor's own events are stored as `custom.*`.
+Every event the engine raises is recorded. Agent output streams as `agent.update` (stored too when a
+workflow sets `NotificationPolicy.LogAgentUpdates`), complete responses are stored as
+`agent.response`, and an executor's own events are stored as `custom.*` with their properties. A
+request port parks the instance; `IInstanceControl.RespondAsync` answers it on any replica.
 
 ## What it provides
 
 | Area | Behaviour |
 | --- | --- |
 | Execution | Versioned registration, or definitions resolved from your own storage at run time; instances pin the version they started with |
-| Durability | Checkpoint per superstep by default; resume from the last committed checkpoint |
-| Multi-instance | Lease-based dispatch; at most one replica executes an instance at a time |
+| Durability | Checkpoint per superstep by default; approvals, answers, retries and lost leases all resume from the last committed checkpoint |
+| Requests | Agent Framework request ports park the instance with no process holding it; one answer wins, on any replica |
+| Multi-instance | Lease-based dispatch; at most one replica executes an instance at a time; an interactive start can claim at once on the replica that took it; background services selectable per process |
 | Failure policy | The workflow's `Classify` chooses retry, dead-stop, or escalate |
 | Approvals | Any executor can be gated by configuration; decisions resume the run on any replica |
 | Middleware | Run-level and executor-level pipelines with `next()` semantics |
@@ -138,7 +141,8 @@ responses are stored as `agent.response`, and an executor's own events are store
 
 `POST /workflows/{name}/instances` · `GET /instances/{id}` · `GET /instances/{id}/events` (SSE) ·
 `GET /instances/{id}/events/history` · `GET /instances/{id}/graph` ·
-`POST /instances/{id}/{cancel,rerun,retry,suspend,resume}` · `POST /approvals/{id}/decision`
+`POST /instances/{id}/{cancel,rerun,retry,suspend,resume}` · `POST /approvals/{id}/decision` ·
+`GET /instances/{id}/requests` · `POST /instances/{id}/requests/{requestId}/response`
 
 ## Swapping storage and transport
 
