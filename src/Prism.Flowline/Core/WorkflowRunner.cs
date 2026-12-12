@@ -57,12 +57,18 @@ public sealed class WorkflowRunner
     private int _currentSuperstep;
 
     /// <summary>
-    /// The last checkpoint the engine committed in this run, or the one it resumed from. Written to
-    /// the instance as each superstep completes, so whichever replica claims the instance next —
-    /// after an approval, an answer, a retry or a lost lease — resumes from here rather than
-    /// starting the graph again from its input.
+    /// The last checkpoint whose superstep the run loop has seen complete, or the one the run resumed
+    /// from. Where a parked run resumes: a gate or a wait halts the engine in the middle of a superstep,
+    /// and the checkpoint the engine may still commit for that superstep lacks the parked delivery.
     /// </summary>
     private string? _latestCheckpointId;
+
+    /// <summary>
+    /// Writes each checkpoint on the instance as the engine commits it, so a replica that dies
+    /// between two supersteps leaves the latest one behind even when the run loop, which lags the
+    /// engine, had not reached that superstep's completion yet.
+    /// </summary>
+    private CommittedCheckpointRecorder? _recorder;
 
     /// <summary>Requests the engine raised in this run that have no answer yet.</summary>
     private readonly HashSet<string> _unanswered = new(StringComparer.Ordinal);
@@ -188,7 +194,8 @@ public sealed class WorkflowRunner
 
         Workflow workflow = await descriptor.Definition.BuildAsync(buildContext, cancellationToken).ConfigureAwait(false);
 
-        CheckpointManager checkpointManager = CheckpointManager.CreateJson(_deps.Checkpoints);
+        _recorder = new CommittedCheckpointRecorder(_deps.Checkpoints, _deps.Instances, instance.InstanceId);
+        CheckpointManager checkpointManager = CheckpointManager.CreateJson(_recorder);
         _latestCheckpointId = instance.LatestCheckpointId;
 
         await PublishAsync(instance, WorkflowEventTypes.WorkflowStarted, new
@@ -267,7 +274,7 @@ public sealed class WorkflowRunner
                         _currentSuperstep = step.StepNumber;
                         if (step.CompletionInfo?.Checkpoint is { } checkpoint)
                         {
-                            await RecordCheckpointAsync(instance, checkpoint.CheckpointId, cancellationToken).ConfigureAwait(false);
+                            _latestCheckpointId = checkpoint.CheckpointId;
                         }
 
                         await PublishAsync(instance, WorkflowEventTypes.SuperstepCompleted,
@@ -625,6 +632,10 @@ public sealed class WorkflowRunner
         Exception error,
         CancellationToken cancellationToken)
     {
+        // A checkpoint the engine commits after the failure lacks the failed delivery; a retry must
+        // not resume past it.
+        _recorder?.Stop();
+
         var failure = new WorkflowFailure(
             executorId, error, instance.AttemptCount + 1, _currentSuperstep, new Dictionary<string, object?>());
 
@@ -759,6 +770,7 @@ public sealed class WorkflowRunner
     /// </remarks>
     private async Task ParkAsync(WorkflowInstance instance, InstanceStatus status, string reason, CancellationToken cancellationToken)
     {
+        _recorder?.Stop();
         await TransitionAsync(instance, status, null, cancellationToken).ConfigureAwait(false);
         await PublishAsync(instance, WorkflowEventTypes.WorkflowWaiting, new
         {
@@ -770,14 +782,37 @@ public sealed class WorkflowRunner
     }
 
     /// <summary>
-    /// Records a committed checkpoint on the instance. Unconditional and cheap — one pointer per
-    /// superstep — because a replica that dies between supersteps leaves only what was written here.
+    /// The checkpoint store as the engine sees it in one run: a committed checkpoint is written on the
+    /// instance as it is committed, one pointer per superstep, while the instance is running and until
+    /// the run decides it is over. A write that arrives after the run parked or failed is refused by
+    /// the store's transition, so it cannot move a parked instance past the delivery it parked on.
     /// </summary>
-    private async ValueTask RecordCheckpointAsync(WorkflowInstance instance, string checkpointId, CancellationToken cancellationToken)
+    private sealed class CommittedCheckpointRecorder(
+        ICheckpointStore<JsonElement> inner, IInstanceStore instances, string instanceId) : ICheckpointStore<JsonElement>
     {
-        _latestCheckpointId = checkpointId;
-        await _deps.Instances.UpdateAsync(instance.InstanceId, m => m.LatestCheckpointId = checkpointId, cancellationToken)
-            .ConfigureAwait(false);
+        private volatile bool _recording = true;
+
+        /// <summary>Stops recording: what the engine commits from here on is not where the instance resumes.</summary>
+        public void Stop() => _recording = false;
+
+        public async ValueTask<CheckpointInfo> CreateCheckpointAsync(string sessionId, JsonElement value, CheckpointInfo? parent = null)
+        {
+            CheckpointInfo committed = await inner.CreateCheckpointAsync(sessionId, value, parent).ConfigureAwait(false);
+            if (_recording)
+            {
+                await instances.TryTransitionAsync(
+                    instanceId, InstanceStatus.Running, InstanceStatus.Running,
+                    m => m.LatestCheckpointId = committed.CheckpointId, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            return committed;
+        }
+
+        public ValueTask<JsonElement> RetrieveCheckpointAsync(string sessionId, CheckpointInfo key)
+            => inner.RetrieveCheckpointAsync(sessionId, key);
+
+        public ValueTask<IEnumerable<CheckpointInfo>> RetrieveIndexAsync(string sessionId, CheckpointInfo? withParent = null)
+            => inner.RetrieveIndexAsync(sessionId, withParent);
     }
 
     /// <summary>

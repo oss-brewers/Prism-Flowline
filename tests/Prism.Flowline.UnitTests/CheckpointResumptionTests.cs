@@ -38,6 +38,18 @@ public class CheckpointResumptionTests
     }
 
     [Fact]
+    public async Task A_checkpoint_is_on_the_instance_as_soon_as_the_engine_commits_it__before_the_next_superstep_runs()
+    {
+        var definition = new ObservingWorkflow(_stores);
+        await _stores.SeedAsync(definition, "i1");
+
+        await _stores.NewReplica(definition).RunAsync("i1");
+
+        definition.SeenBySecond.Should().NotBeNull(
+            "a replica that dies while the second superstep runs must leave the first superstep's checkpoint behind, whether or not its run loop had caught up");
+    }
+
+    [Fact]
     public async Task A_node_before_a_gate_runs_once_across_the_approval()
     {
         var definition = new GateAfterStepWorkflow(_counts);
@@ -185,6 +197,29 @@ public class CheckpointResumptionTests
                 }
 
                 return input;
+            }
+        }
+    }
+
+    private sealed class ObservingWorkflow(RunHarness stores) : IWorkflowDefinition<SampleContext, SampleResult>
+    {
+        public string Name => "observing";
+        public string Version => "1.0.0";
+        public string? SeenBySecond { get; private set; }
+
+        public ValueTask<Workflow> BuildAsync(WorkflowBuildContext context, CancellationToken cancellationToken)
+        {
+            ExecutorBinding first = context.Node(new CountedStep("first", new Invocations()));
+            ExecutorBinding second = context.Node(new Look("second", this, stores));
+            return new ValueTask<Workflow>(new WorkflowBuilder(first).AddEdge(first, second).WithOutputFrom(second).Build());
+        }
+
+        private sealed class Look(string id, ObservingWorkflow owner, RunHarness stores) : HostExecutor<SampleContext, SampleResult>(id)
+        {
+            protected override async ValueTask<SampleResult> ExecuteCoreAsync(SampleContext input, IWorkflowContext context, CancellationToken cancellationToken)
+            {
+                owner.SeenBySecond = (await stores.Instances.GetAsync("i1", cancellationToken))!.LatestCheckpointId;
+                return new SampleResult(input.Value);
             }
         }
     }
