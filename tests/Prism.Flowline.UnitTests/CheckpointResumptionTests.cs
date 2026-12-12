@@ -94,6 +94,26 @@ public class CheckpointResumptionTests
     }
 
     [Fact]
+    public async Task A_run_told_to_stop__stops_its_engine__so_the_node_it_stopped_in_goes_no_further()
+    {
+        var definition = new ThreeStepWorkflow(_counts, stopAt: "middle");
+        await _stores.SeedAsync(definition, "i1");
+        using var lost = new CancellationTokenSource();
+        definition.Stopping = lost;
+
+        Func<Task> dying = () => _stores.NewReplica(definition).RunAsync("i1", lost.Token);
+        await dying.Should().ThrowAsync<OperationCanceledException>();
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (_counts.Of("middle:stopped") == 0)
+        {
+            await Task.Delay(10, patience.Token);
+        }
+
+        _counts.Of("middle:stopped").Should().Be(1, "the engine's own run is cancelled, not only the watching of it");
+        _counts.Of("last").Should().Be(0);
+    }
+
+    [Fact]
     public async Task A_resumed_run_says_so_on_its_stream()
     {
         var definition = new FlakyWorkflow(_counts);
@@ -153,7 +173,15 @@ public class CheckpointResumptionTests
                 if (stopping() is { } source)
                 {
                     await source.CancelAsync();
-                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        counts.Add(Id + ":stopped");
+                        throw;
+                    }
                 }
 
                 return input;

@@ -207,9 +207,26 @@ public sealed class WorkflowRunner
                 workflow, descriptor, DeserializeContext(descriptor, instance.ContextJson),
                 checkpointManager, instance.InstanceId, cancellationToken).ConfigureAwait(false);
 
-        RunOutcome outcome = await PumpAsync(run, instance, descriptor, invocation, cancellationToken).ConfigureAwait(false);
-        invocation.Items["outcome"] = outcome;
-        invocation.Result = outcome.Result;
+        // The engine runs on its own once started: the token passed in stops the watching, not the run. A run told to
+        // stop — a lost lease, an operator's cancel, a replica shutting down — stops the engine too, so that no node
+        // goes on here while another replica takes the instance over. Disposed either way, so that a run that parked
+        // or finished leaves nothing behind.
+        await using (run.ConfigureAwait(false))
+        {
+            RunOutcome outcome;
+            try
+            {
+                outcome = await PumpAsync(run, instance, descriptor, invocation, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await run.CancelRunAsync().ConfigureAwait(false);
+                throw;
+            }
+
+            invocation.Items["outcome"] = outcome;
+            invocation.Result = outcome.Result;
+        }
     }
 
     private async Task<RunOutcome> PumpAsync(

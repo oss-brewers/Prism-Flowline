@@ -1496,7 +1496,7 @@ The runner writes `LatestCheckpointId` as each superstep's checkpoint commits, a
 | A retry after a failure | The last checkpoint before the failing superstep | The failing superstep |
 | A lease lost, a replica stopped or killed | The last checkpoint recorded before it stopped | The superstep it stopped in |
 
-A run that is told to stop — a lost lease, an operator's cancel, a replica shutting down — ends without writing anything that reads as an outcome; before, the engine's quiet end of stream was taken for a completed graph. `workflow.started` carries `resumed: true` on every claim that resumes. The operator path, `POST /instances/{id}/rerun` with `mode: "resume"` and a `fromCheckpointId` from `GET /instances/{id}/checkpoints`, still resumes from a checkpoint of the operator's choosing.
+A run that is told to stop — a lost lease, an operator's cancel, a replica shutting down — ends without writing anything that reads as an outcome, and its engine is cancelled with it, so no node goes on running on that replica while another takes the instance over. Before, the token stopped only the watching: the engine's quiet end of stream was taken for a completed graph, and the engine itself ran on. `workflow.started` carries `resumed: true` on every claim that resumes. The operator path, `POST /instances/{id}/rerun` with `mode: "resume"` and a `fromCheckpointId` from `GET /instances/{id}/checkpoints`, still resumes from a checkpoint of the operator's choosing.
 
 ## Human approval gates
 
