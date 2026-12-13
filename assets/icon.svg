@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Prism Flowline: one input enters a prism and leaves as three branches, each ending in a node. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1E1B4B"/>
+      <stop offset="1" stop-color="#4338CA"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="24" fill="url(#bg)"/>
+  <line x1="47" y1="64" x2="80" y2="62" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="5" stroke-linecap="round"/>
+  <polygon points="64,30 96,94 32,94" fill="#FFFFFF" fill-opacity="0.14" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="round"/>
+  <line x1="16" y1="70" x2="47" y2="64" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="16" cy="70" r="6" fill="#FFFFFF"/>
+  <line x1="80" y1="62" x2="114" y2="44" stroke="#22D3EE" stroke-width="5" stroke-linecap="round"/>
+  <line x1="80" y1="62" x2="114" y2="64" stroke="#FBBF24" stroke-width="5" stroke-linecap="round"/>
+  <line x1="80" y1="62" x2="114" y2="84" stroke="#F472B6" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="114" cy="44" r="6" fill="#22D3EE"/>
+  <circle cx="114" cy="64" r="6" fill="#FBBF24"/>
+  <circle cx="114" cy="84" r="6" fill="#F472B6"/>
+</svg>
