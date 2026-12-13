@@ -35,6 +35,7 @@ additive: a 1.0.0 host keeps working unchanged.
   replaying the graph from its input.
 - **`custom.*` events** carry the event's own properties.
 - Writers outside the run take their event sequence after the ones already stored.
+- Both packages name OSS Brewers as their author.
 
 ### Fixed
 
