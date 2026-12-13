@@ -7,7 +7,7 @@
   <PropertyGroup Label="Package">
     <IsPackable>true</IsPackable>
     <PackageId>OssBrewers.Prism.Flowline.Testing</PackageId>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <Title>Prism Flowline - store contract for provider authors</Title>
     <Authors>OSS Brewers</Authors>
     <Company>oss-brewers</Company>

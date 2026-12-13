@@ -134,7 +134,11 @@ public class DispatcherServiceTests
         int claimed = await dispatcher.PollOnceAsync(default);
 
         claimed.Should().Be(1);
-        (await _instances.GetAsync("i1", default))!.LeaseOwner.Should().Be("replica-1");
+        // The instance as handed to the runner, not the row read back: the inert run can finish and release
+        // the lease before a read-back, and did on CI.
+        WorkflowInstance dispatched = await runners.FirstCreated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        dispatched.InstanceId.Should().Be("i1");
+        dispatched.LeaseOwner.Should().Be("replica-1");
     }
 
     [Fact]
@@ -321,9 +325,13 @@ public class DispatcherServiceTests
     {
         public System.Collections.Concurrent.ConcurrentBag<string> Seen { get; } = [];
 
+        public TaskCompletionSource<WorkflowInstance> FirstCreated { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public WorkflowRunner Create(WorkflowInstance instance)
         {
             Seen.Add(instance.InstanceId);
+            FirstCreated.TrySetResult(instance);
             return BuildInert();
         }
 

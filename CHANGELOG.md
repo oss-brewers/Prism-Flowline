@@ -4,7 +4,23 @@ All notable changes to the `OssBrewers.Prism.Flowline` and `OssBrewers.Prism.Flo
 recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the packages use
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.1.0 - Unreleased
+## 1.1.1 - Unreleased
+
+Fixes found by CI after 1.1.0 was published. No API changes.
+
+### Fixed
+
+- **Stopping a disposed dispatcher threw.** `DispatcherService.StopAsync` threw `ObjectDisposedException` when the
+  host had already disposed the service, as a minimal-hosting app does when it returns. It now skips the cancel
+  in that case, since disposal has already cancelled the runs, and `Dispose` runs only once.
+- **Building `Prism.Flowline.Testing` did not produce its package.** Only `Prism.Flowline` packed on build; the
+  Testing project now does too. The published packages were not affected, because the workflows pack both
+  projects explicitly.
+- **Flaky tests.** The chaos tests failed at random because of the dispatcher bug above.
+  `Claims_and_dispatches_a_pending_instance` read the lease back after the run could already have released it,
+  and now checks the instance as it was handed to the runner.
+
+## 1.1.0 - 2026-12-13
 
 Everything an embedding host needs to run Flowline beneath it as its durable workflow host. All changes are
 additive: a 1.0.0 host keeps working unchanged.
@@ -47,8 +63,6 @@ additive: a 1.0.0 host keeps working unchanged.
   took the instance over. The engine's run is now cancelled, and the stopped run writes no outcome.
 - **Streaming runs were not always disposed.** A streaming run is now disposed whether it completed, parked or
   stopped.
-- **Stopping a disposed dispatcher threw.** `DispatcherService.StopAsync` no longer throws
-  `ObjectDisposedException` when the host has already disposed the service.
 
 ## 1.0.0 - 2026-11-25
 
