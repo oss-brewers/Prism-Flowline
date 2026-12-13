@@ -518,6 +518,17 @@ public sealed class CodeAuthoringHostFixture : WebApplicationFactory<Program>
     /// <summary>Runs the expiry sweep now rather than waiting on the background interval.</summary>
     public ValueTask<int> SweepAsync() => Resolve<IApprovalService>().SweepExpiredAsync(default);
 
+    /// <summary>
+    /// Sweeps once the approval's window has passed. The expiring gates declare a one-millisecond window,
+    /// and a sweep that lands inside it on a warm host finds nothing due.
+    /// </summary>
+    public async ValueTask<int> SweepAfterExpiryAsync(string approvalId)
+    {
+        ApprovalRequest approval = (await ApprovalAsync(approvalId))!;
+        await Task.Delay(approval.ExpiresAt - approval.CreatedAt + TimeSpan.FromMilliseconds(20));
+        return await SweepAsync();
+    }
+
     public async Task<ApprovalRequest?> ApprovalAsync(string approvalId)
         => await Resolve<IApprovalStore>().GetAsync(approvalId, default);
 

@@ -57,6 +57,17 @@ public sealed class DslAuthoringHostFixture : DslHostFixture
 
     public ValueTask<int> SweepAsync() => Resolve<IApprovalService>().SweepExpiredAsync(default);
 
+    /// <summary>
+    /// Sweeps once the approval's window has passed. The documents declare a one-millisecond window, and a
+    /// sweep that lands inside it on a warm host finds nothing due; CI failed that way.
+    /// </summary>
+    public async Task SweepAfterExpiryAsync(string approvalId)
+    {
+        ApprovalRequest approval = (await ApprovalAsync(approvalId))!;
+        await Task.Delay(approval.ExpiresAt - approval.CreatedAt + TimeSpan.FromMilliseconds(20));
+        await SweepAsync();
+    }
+
     public async Task<ApprovalRequest?> ApprovalAsync(string approvalId)
         => await Resolve<IApprovalStore>().GetAsync(approvalId, default);
 
@@ -152,7 +163,7 @@ public class DslGateAuthoringTests : IClassFixture<DslAuthoringHostFixture>
         (string instanceId, string approvalId) =
             await _fixture.StartAndParkAsync(_client, "dsl-gate-auto", Context("ORD-DG4"));
 
-        await _fixture.SweepAsync();
+        await _fixture.SweepAfterExpiryAsync(approvalId);
 
         (await _fixture.ApprovalAsync(approvalId))!.State.Should().Be(ApprovalState.Approved);
         await _fixture.WaitForStatusAsync(instanceId, InstanceStatus.Completed);
@@ -164,7 +175,7 @@ public class DslGateAuthoringTests : IClassFixture<DslAuthoringHostFixture>
         (string instanceId, string approvalId) =
             await _fixture.StartAndParkAsync(_client, "dsl-gate-lapse", Context("ORD-DG5"));
 
-        await _fixture.SweepAsync();
+        await _fixture.SweepAfterExpiryAsync(approvalId);
 
         (await _fixture.ApprovalAsync(approvalId))!.State.Should().Be(ApprovalState.Expired);
 

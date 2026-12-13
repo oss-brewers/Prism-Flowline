@@ -20,7 +20,8 @@ Fixes found by CI after 1.1.0 was published. No API changes.
   projects explicitly.
 - **Flaky tests.** The chaos tests failed at random because of the dispatcher bug above.
   `Claims_and_dispatches_a_pending_instance` read the lease back after the run could already have released it,
-  and now checks the instance as it was handed to the runner.
+  and now checks the instance as it was handed to the runner. The approval-expiry tests swept inside their
+  one-millisecond window on a warm host and found nothing due; they now sweep once the window has passed.
 
 ## 1.1.0 - 2026-12-13
 

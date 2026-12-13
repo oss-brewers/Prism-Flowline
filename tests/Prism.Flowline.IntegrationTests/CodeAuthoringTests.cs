@@ -312,10 +312,10 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
     [Fact]
     public async Task An_expired_gate_that_dead_stops_ends_the_run_without_the_node()
     {
-        (string instanceId, _) =
+        (string instanceId, string approvalId) =
             await _host.StartAndParkAsync(_client, "expire-dead-stop", new OrderContext("ORD-E1"));
 
-        (await _host.SweepAsync()).Should().BeGreaterThan(0, "the window has already closed");
+        (await _host.SweepAfterExpiryAsync(approvalId)).Should().BeGreaterThan(0, "the window has already closed");
 
         WorkflowInstance instance = await _host.WaitForStatusAsync(instanceId, InstanceStatus.DeadStopped);
 
@@ -329,7 +329,7 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
         (string instanceId, string approvalId) =
             await _host.StartAndParkAsync(_client, "expire-reject", new OrderContext("ORD-E2"));
 
-        await _host.SweepAsync();
+        await _host.SweepAfterExpiryAsync(approvalId);
 
         (await _host.ApprovalAsync(approvalId))!.State.Should().Be(ApprovalState.Rejected);
 
@@ -345,7 +345,7 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
         (string instanceId, string approvalId) =
             await _host.StartAndParkAsync(_client, "expire-auto-approve", new OrderContext("ORD-E3"));
 
-        await _host.SweepAsync();
+        await _host.SweepAfterExpiryAsync(approvalId);
 
         (await _host.ApprovalAsync(approvalId))!.State.Should().Be(ApprovalState.Approved);
 
@@ -366,7 +366,7 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
         (string instanceId, string approvalId) =
             await _host.StartAndParkAsync(_client, "expire-escalate", new OrderContext("ORD-E4"));
 
-        await _host.SweepAsync();
+        await _host.SweepAfterExpiryAsync(approvalId);
 
         ApprovalRequest? approval = await _host.ApprovalAsync(approvalId);
 
@@ -383,7 +383,7 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
         (string instanceId, string approvalId) =
             await _host.StartAndParkAsync(_client, "expire-escalate", new OrderContext("ORD-E5"));
 
-        await _host.SweepAsync();   // escalates
+        await _host.SweepAfterExpiryAsync(approvalId);   // escalates
         await _host.SweepAsync();   // falls through
 
         (await _host.ApprovalAsync(approvalId))!.State.Should().Be(ApprovalState.Expired);
@@ -405,7 +405,7 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
 
         DateTimeOffset before = (await _host.ApprovalAsync(approvalId))!.ExpiresAt;
 
-        await _host.SweepAsync();
+        await _host.SweepAfterExpiryAsync(approvalId);
 
         ApprovalRequest? after = await _host.ApprovalAsync(approvalId);
 
