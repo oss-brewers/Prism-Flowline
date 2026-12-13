@@ -111,6 +111,9 @@ public sealed class DispatcherService : BackgroundService
     /// </summary>
     private readonly CancellationTokenSource _stopping = new();
 
+    /// <summary>1 once <see cref="Dispose"/> has run; <see cref="_stopping"/> is then cancelled and disposed.</summary>
+    private int _disposed;
+
     public DispatcherService(
         IInstanceStore instances,
         IWorkflowRunnerFactory runners,
@@ -197,18 +200,32 @@ public sealed class DispatcherService : BackgroundService
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        await _stopping.CancelAsync().ConfigureAwait(false);
+        // The host can dispose the service before it calls StopAsync: a minimal-hosting app disposes its
+        // services when it returns, and a test host may stop it afterwards. Dispose has cancelled the runs.
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            try
+            {
+                await _stopping.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Disposed between the check and the cancel, and so already cancelled.
+            }
+        }
+
         await base.StopAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public override void Dispose()
     {
-        // A process that never ran this as a hosted service still stops what it claimed directly.
-        if (!_stopping.IsCancellationRequested)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            _stopping.Cancel();
+            return;
         }
 
+        // A process that never ran this as a hosted service still stops what it claimed directly.
+        _stopping.Cancel();
         _stopping.Dispose();
         base.Dispose();
     }

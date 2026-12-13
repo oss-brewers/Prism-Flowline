@@ -114,6 +114,36 @@ public sealed class DispatchServicesTests
     }
 
     [Fact]
+    public async Task DispatcherService_StopAfterDispose_DoesNotThrow()
+    {
+        // A minimal-hosting app disposes its services when it returns, and the test host can stop them
+        // afterwards; the chaos tests failed on ObjectDisposedException from StopAsync that way.
+        var dispatcher = new DispatcherService(
+            _store, new DummyRunnerFactory(), new ConcurrencyLimiter(10), _options, NullLogger<DispatcherService>.Instance);
+
+        dispatcher.Dispose();
+        Func<Task> stop = () => dispatcher.StopAsync(CancellationToken.None);
+
+        await stop.Should().NotThrowAsync();
+    }
+
+    [Fact]
+    public async Task DispatcherService_DisposeTwiceAfterStop_DoesNotThrow()
+    {
+        var dispatcher = new DispatcherService(
+            _store, new DummyRunnerFactory(), new ConcurrencyLimiter(10), _options, NullLogger<DispatcherService>.Instance);
+
+        await dispatcher.StopAsync(CancellationToken.None);
+        Action dispose = () =>
+        {
+            dispatcher.Dispose();
+            dispatcher.Dispose();
+        };
+
+        dispose.Should().NotThrow();
+    }
+
+    [Fact]
     public async Task RetentionService_RunsCycleWithoutError()
     {
         var events = new InMemoryEventStore();

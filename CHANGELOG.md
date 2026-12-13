@@ -47,6 +47,8 @@ additive: a 1.0.0 host keeps working unchanged.
   took the instance over. The engine's run is now cancelled, and the stopped run writes no outcome.
 - **Streaming runs were not always disposed.** A streaming run is now disposed whether it completed, parked or
   stopped.
+- **Stopping a disposed dispatcher threw.** `DispatcherService.StopAsync` no longer throws
+  `ObjectDisposedException` when the host has already disposed the service.
 
 ## 1.0.0 - 2026-11-25
 
