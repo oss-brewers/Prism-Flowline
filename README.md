@@ -1,4 +1,4 @@
-# Prism Flowline
+# <img src="https://github.com/oss-brewers/Prism-Flowline/tree/master/assets/icon.png" alt="logo" style="width:40px;"/>  Prism Flowline
 
 [![CI](https://github.com/oss-brewers/Prism-Flowline/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Flowline/actions/workflows/ci.yml)
 [![Container](https://github.com/oss-brewers/Prism-Flowline/actions/workflows/container.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Flowline/actions/workflows/container.yml)
