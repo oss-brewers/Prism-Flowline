@@ -19,6 +19,13 @@ public static class DslSchemaValidator
     private static readonly Lazy<JsonSchema> Schema = new(
         () => JsonSchema.FromText(SchemaTextValue.Value), isThreadSafe: true);
 
+    /// <summary>
+    /// Serialises evaluation. JsonSchema.Net 7 (7.3.4 and 7.4.0 alike) is not safe when several threads
+    /// evaluate one schema object at once: a broken document can come back valid, as it did on CI.
+    /// Validation runs when a workflow is registered, so the lock costs nothing that matters.
+    /// </summary>
+    private static readonly Lock EvaluationLock = new();
+
     /// <summary>The published schema, as served by <c>GET /v2/dsl/schema</c>.</summary>
     public static string SchemaText => SchemaTextValue.Value;
 
@@ -29,10 +36,14 @@ public static class DslSchemaValidator
             return [DslDiagnostic.Error(DslCodes.MalformedJson, string.Empty, "The document is empty.")];
         }
 
-        EvaluationResults results = Schema.Value.Evaluate(document, new EvaluationOptions
+        EvaluationResults results;
+        lock (EvaluationLock)
         {
-            OutputFormat = OutputFormat.List
-        });
+            results = Schema.Value.Evaluate(document, new EvaluationOptions
+            {
+                OutputFormat = OutputFormat.List
+            });
+        }
 
         if (results.IsValid)
         {

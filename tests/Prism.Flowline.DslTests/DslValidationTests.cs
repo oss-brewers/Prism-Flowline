@@ -689,4 +689,30 @@ public class DslValidationTests
         result.Document.Should().BeNull();
         result.Validation.Diagnostics.Should().OnlyContain(d => d.Code == DslCodes.SchemaViolation);
     }
+
+    [Fact]
+    public async Task Schema_validation_holds_when_many_threads_validate_at_once()
+    {
+        // JsonSchema.Net 7 gets the answer wrong when several threads evaluate one schema object at once:
+        // a broken document can come back valid. CI failed Uppercase_node_id_is_refused that way.
+        string text = DslFixtures.Broken(d => DslFixtures.Node(d, 0)["id"] = "Validate");
+
+        for (int round = 0; round < 20; round++)
+        {
+            using var start = new ManualResetEventSlim();
+            Task<IReadOnlyList<DslDiagnostic>>[] runs = Enumerable.Range(0, 16)
+                .Select(_ => Task.Run(() =>
+                {
+                    start.Wait();
+                    return DslSchemaValidator.Validate(JsonNode.Parse(text));
+                }))
+                .ToArray();
+            start.Set();
+
+            foreach (IReadOnlyList<DslDiagnostic> diagnostics in await Task.WhenAll(runs))
+            {
+                diagnostics.Should().Contain(d => d.Code == DslCodes.SchemaViolation);
+            }
+        }
+    }
 }

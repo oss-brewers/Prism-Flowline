@@ -13,6 +13,8 @@ Fixes found by CI after 1.1.0 was published. No API changes.
 - **Stopping a disposed dispatcher threw.** `DispatcherService.StopAsync` threw `ObjectDisposedException` when the
   host had already disposed the service, as a minimal-hosting app does when it returns. It now skips the cancel
   in that case, since disposal has already cancelled the runs, and `Dispose` runs only once.
+- **DSL schema validation could pass a broken document.** JsonSchema.Net 7 gives wrong results when several
+  threads evaluate one schema object at once, and the validator shared one. Evaluation is now serialised.
 - **Building `Prism.Flowline.Testing` did not produce its package.** Only `Prism.Flowline` packed on build; the
   Testing project now does too. The published packages were not affected, because the workflows pack both
   projects explicitly.
